@@ -1,8 +1,7 @@
 #!/bin/bash
-# Build native/bin/libxtk.so (custom CUDA kernels for the lean imagined step and normalized layers,
-# xsoma/tailk.py and xsoma/lnk.py) with g++ and the CUDA wheels of the Python environment.
-# No nvcc needed: kernel source is generated in Python and compiled by NVRTC on first call.
-# Usage: bash native/build_xtk.sh [VENV]    (VENV default: sys.prefix of python in PATH)
+# Build native/bin/libxtk.so, which compiles and calls our CUDA kernels (xsoma/tailk.py and xsoma/lnk.py), and native/bin/libxsdev.so
+# (xmdev.cpp), with g++ and the CUDA packages of the Python environment. It needs no nvcc, because NVRTC compiles the kernels.
+# Usage: bash native/build_xtk.sh [ENVIRONMENT]    (default: the one of python3)
 set -u
 VENV=${1:-$(python3 -c "import sys; print(sys.prefix)")}
 V=$(ls -d "$VENV"/lib/python3.*/site-packages/nvidia | head -1)
@@ -42,6 +41,6 @@ if ! ldconfig -p 2>/dev/null | grep -q 'libcuda\.so' && ! g++ -x c++ - -shared -
 fi
 
 g++ -O2 -std=c++17 -shared -fPIC xtk.cpp -o "bin/libxtk.so.tmp.$$" \
-  -I"$J/include" $CUDA_INCS \
+  -isystem "$J/include" $CUDA_INCS \
   "$NVRTC_LIB" -Wl,-rpath,"$NVRTC_RPATH" $CUDA_LINK && mv -f "bin/libxtk.so.tmp.$$" bin/libxtk.so && echo BUILD_OK libxtk || { rm -f "bin/libxtk.so.tmp.$$"; exit 3; }
 g++ -O2 -std=c++17 -shared -fPIC xmdev.cpp -o "bin/libxsdev.so.tmp.$$" -ldl && mv -f "bin/libxsdev.so.tmp.$$" bin/libxsdev.so && echo BUILD_OK libxsdev || { rm -f "bin/libxsdev.so.tmp.$$"; exit 3; }

@@ -10,7 +10,8 @@ fall (`success`), and the mean velocity-tracking errors while the robot is alive
     python -m xsoma.evaluate <run dir or checkpoint> [...] [--n 2048] [--scale 0.5] [--sole_friction 0] [--preset fast_sac]
 
 A run directory is evaluated checkpoint by checkpoint (XSoma: ckpt/*.npz; Holosoma: hs/**/model_*.npz), each with its wall-clock
-time since the run's launch, and the records are appended to <run>/eval.jsonl. The defaults are the setting that Holosoma's
+time since the run's launch, and the records go to <run>/eval.jsonl, or to <run>/eval_scale1.jsonl with --scale 1. An existing file is
+replaced. The defaults are the setting that Holosoma's
 MuJoCo Warp baselines train in: terrain scale 0.5, sole friction fixed at 0.8. train.py calls this module after training.
 """
 
@@ -103,17 +104,18 @@ def act_fn(kind, normalize=False):
 def checkpoints(run):
     """(path, wall-clock seconds since launch, env steps or iteration) of a run directory's checkpoints."""
     out = []
+    clock = os.path.join(run, "clock.jsonl")  # tools/time_xsoma.py
+    measured = {r["file"]: r["elapsed_s"] for r in map(json.loads, open(clock)) if r["event"] == "checkpoint"} if os.path.exists(clock) else {}
     for p in sorted(glob.glob(os.path.join(run, "ckpt", "*.npz"))):  # XSoma
         meta = json.load(open(p[: -len(".npz")] + ".json"))
-        out.append((p, meta.get("wall_s", meta["train_s"]), meta["env_steps"]))
-    if not out:  # Holosoma: model_*.pt converted to .npz (tools/holosoma_ckpt.py stores the time since launch)
-        for p in sorted(glob.glob(os.path.join(run, "hs", "**", "model_*.npz"), recursive=True)):
-            z = np.load(p)
-            if "wall_s" in z.files:
-                wall = float(z["wall_s"])
-            else:  # no stored time: the .pt file's modification time minus the launch time that <run>/t_start holds
-                wall = os.path.getmtime(p[: -len(".npz")] + ".pt") - float(open(os.path.join(run, "t_start")).read().split()[0])
-            out.append((p, wall, int(z["iteration"])))
+        out.append((p, measured.get(os.path.basename(p), meta["wall_s"]), meta["env_steps"]))
+    for p in sorted(glob.glob(os.path.join(run, "hs", "**", "model_*.npz"), recursive=True)):
+        z = np.load(p)
+        if "wall_s" in z.files:
+            wall = float(z["wall_s"])
+        else:  # no stored time: the .pt file's modification time minus the launch time that <run>/t_start holds
+            wall = os.path.getmtime(p[: -len(".npz")] + ".pt") - float(open(os.path.join(run, "t_start")).read().split()[0])
+        out.append((p, wall, int(z["iteration"])))
     return out
 
 
@@ -127,21 +129,13 @@ def load_policy(path, which="avg"):
 def make_sim(n=2048, scale=0.5, sole_friction=False, preset="fast_sac", terrain="mix"):
     """The evaluation simulator; the defaults are the setting that Holosoma's MuJoCo Warp baselines train in (terrain scale 0.5,
     sole friction fixed at 0.8)."""
-    kw = {}
-    ph = os.environ.get("XS_EVAL_PHYS", "")  # diagnostic only: "nabla:<mode>:<cap_points>[:<ncon>:<nrows>]", unset = MuJoCo Warp
-    if ph.startswith("nabla"):
-        w = ph.split(":")
-        kw = {"physics": "nabla", "nabla_mode": w[1] if len(w) > 1 else "analytic", "nabla_cap_points": int(w[2]) if len(w) > 2 else 3}
-        if len(w) > 4:
-            kw.update(nabla_nconmax=int(w[3]), nabla_njmax=int(w[4]))
-        print(f"[eval] DIAGNOSTIC physics {kw}", flush=True)
-    return Sim(SimCfg(num_envs=n, terrain=terrain, terrain_scale=scale, preset=preset, sole_friction=sole_friction, random_start=False, **kw))
+    return Sim(SimCfg(num_envs=n, terrain=terrain, terrain_scale=scale, preset=preset, sole_friction=sole_friction, random_start=False))
 
 
 def run_all(sim: Sim, jobs, seed=1, which="avg", out=None):
-    """Evaluate (path, wall_s, steps, run) jobs; one compilation per policy type. Yields the result records; a job with a run
-    directory appends its record to <run>/<out>.jsonl."""
-    progs, key = {}, jax.random.PRNGKey(seed)
+    """Evaluate (path, wall_s, steps, run) jobs; one compilation per policy type. Yields the result records. The records of a run go to
+    <run>/<out>.jsonl, which starts empty."""
+    progs, key, started = {}, jax.random.PRNGKey(seed), set()
     for path, wall, steps, run in jobs:
         kind, normalize, params = load(path, which)
         if (kind, normalize) not in progs:
@@ -154,8 +148,9 @@ def run_all(sim: Sim, jobs, seed=1, which="avg", out=None):
                "len": float(length.mean()), "success": float(1 - fell.mean()), "ended": float(ended.mean()), "err_v": float(ev.mean()),
                "err_w": float(ew.mean()), **{f"rew_{k}": float(v) for k, v in zip(task.TERMS, rew)}}  # fmt: skip
         if run and out:
-            with open(os.path.join(run, out + ".jsonl"), "a") as f:
+            with open(os.path.join(run, out + ".jsonl"), "a" if run in started else "w") as f:
                 f.write(json.dumps(rec) + "\n")
+            started.add(run)
         yield rec
 
 
@@ -169,7 +164,7 @@ def main(argv=None):
     p.add_argument("--terrain", default="mix")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--which", default="avg", help="XSoma checkpoints: avg (the averaged policy) or live")
-    p.add_argument("--out", default="eval", help="records go to <run>/<out>.jsonl")
+    p.add_argument("--out", default="", help="records go to <run>/<out>.jsonl (default: eval, with another terrain scale eval_scale<scale>)")
     a = p.parse_args(argv)
     sim = make_sim(a.n, a.scale, bool(a.sole_friction), a.preset, a.terrain)
     jobs = []
@@ -178,8 +173,8 @@ def main(argv=None):
             jobs += [(c, t, steps, path) for c, t, steps in checkpoints(path)]
         else:
             jobs.append((path, None, None, None))
-    for rec in run_all(sim, jobs, a.seed, a.which, a.out):
-        t = f"{rec['wall_s'] / 60:.1f} min" if rec["wall_s"] is not None else ""
+    for rec in run_all(sim, jobs, a.seed, a.which, a.out or ("eval" if a.scale == 0.5 else f"eval_scale{a.scale:g}")):
+        t = f"{rec['wall_s']:.1f} s" if rec["wall_s"] is not None else ""
         print(f"[eval] {rec['ckpt']} {t}: length {rec['len']:.0f} no fall {rec['success']:.3f} velocity error {rec['err_v']:.3f} m/s "
               f"yaw-rate error {rec['err_w']:.3f} rad/s | Holosoma's tracking terms lin {rec['rew_tracking_lin_vel']:.3f} "
               f"ang {rec['rew_tracking_ang_vel']:.3f}", flush=True)  # fmt: skip

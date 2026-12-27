@@ -1,4 +1,4 @@
-"""Batched rotations in JAX (quaternions wxyz, matrices act on column vectors); as in XMimic (xmimic/rot.py).
+"""Batched rotations in JAX (quaternions wxyz, matrices act on column vectors), as in XMimic.
 
 3x3 products are written elementwise (multiply + sum), so XLA fuses them into the surrounding kernels instead of emitting
 tiny batched matmuls (InstantTrack's --fused_rot, here the only form).

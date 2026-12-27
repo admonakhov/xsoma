@@ -13,7 +13,7 @@ redistributes one of its files:
   its `terrain_locomotion_mix` generator (`docs/holosoma_task.md` cites the source of every part). Changes: rewritten as pure
   JAX functions for batched simulation and for differentiation in imagination; the terrain is one heightfield per tile, not
   stretched; the explicit sole contact pairs are equivalent priority contacts; friction randomization optionally reaches the
-  soles (each listed in the files' docstrings and the README).
+  soles (all of them are listed in the docstrings of the files).
 - `xsoma/evaluate.py` runs the actor networks of Holosoma's PPO and FastSAC, `tools/holosoma_ckpt.py` reads their checkpoints,
   and `tools/holosoma_dump.py` runs Holosoma's environment to record `tests/data/holosoma_g1_ppo_plane.*`.
 
@@ -146,5 +146,5 @@ SOFTWARE.
 ## Dependencies
 
 JAX, MuJoCo, MJX, MuJoCo Warp, NVIDIA Warp and NablaEngine (Apache-2.0), NumPy, Matplotlib and Pillow are installed from
-their own distributions under their own licenses and are not redistributed here. Holosoma itself (for the baselines and
-`tools/holosoma_dump.py`) is installed from its own repository.
+their own distributions under their own licenses and are not redistributed here. Holosoma itself (commit `efd7676` for
+the baselines, `79ba714` for `tools/holosoma_dump.py`) and ∇PO are installed from their own repositories.

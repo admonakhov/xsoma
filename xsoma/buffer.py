@@ -1,4 +1,4 @@
-"""Device replay buffer of env transitions laid out (time, env), as XMimic's: fill level and write head on the device.
+"""The replay buffer, on the GPU: transitions laid out (time, env), with the fill level and the write head beside them.
 
 It keeps the latest steps of all envs in a ring. Collection adds one step at a time (`add`), world-model learning samples windows
 of consecutive steps of one env (`sample_windows`) and policy learning samples starting states for imagination

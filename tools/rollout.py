@@ -7,7 +7,7 @@ All n envs start on one tile and follow a scripted command plan (instead of rand
 unless pushes=0, its pushes. ramp=<s> blends from one command of the plan to the next over that many seconds. The recording holds,
 at 50 Hz, every env's qpos and command, the terrain heights and the tile layout, and per env whether and when it fell.
 Plans are lists of (vx, vy, wz, seconds). "default": walk forward, turn left while walking, walk sideways, walk backward and
-stand, 4 s each. "tour" (the release video and GIF, with ramp=0.8 pushes=0): start from standing, walk, curve left, walk,
+stand, 4 s each. "tour": start from standing, walk, curve left, walk,
 step sideways, curve right, slow down and stand.
 """
 

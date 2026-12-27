@@ -334,7 +334,7 @@ def test_schedule():
 def test_physics():
     """MuJoCo CPU replay of each step in XSoma's scene with Holosoma's start-up randomization (by name) and task.torques."""
     z, meta = data()
-    m = scene.build()  # a fresh copy to randomize
+    m = scene.build()  # a new copy to randomize
     names = list(z["body_names"])
     for i, n in enumerate(names):
         b = m.body(f"robot_{n}").id

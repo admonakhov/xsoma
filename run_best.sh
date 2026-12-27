@@ -1,32 +1,40 @@
 #!/bin/bash
-# Run one XSoma form from training to evaluation:
-#   bash run_best.sh FORM LOG_DIR [SEED] [MINUTES] [extra train.py flags]
+# Train a preset and evaluate all saved policies:
+#   bash run_best.sh PRESET FOLDER [SEED] [MINUTES] [options of train.py]
 #
-#   FORM: best1 | best2 | best3 | best3r | best4 | best4r | fullret1 | fullret4 | sim2real1 | sim2real4 (defined in train.py, FORMS).
-#   An N-GPU form uses the first N cards of CUDA_VISIBLE_DEVICES (default 0,1,2,3).
-#   Source tools/fast_env.sh first to prepare the NablaEngine training environment (sets PY_TRAIN).
-#   Evaluation runs afterwards in the pinned environment (python in PATH) on MuJoCo Warp.
-#   MINUTES: 15 is the published run length (checkpoint every 15 s); below 2 uses the fine grid.
+#   PRESET   v5 | v5x4 | best1 | best2 | best3 | best4 | best4r | fullret1 | fullret4 | sim2real1 | sim2real4 (see FORMS in train.py)
+#   MINUTES  length of the training. Default: .93 for v5, .45 for v5x4 and 15 for all others
+# A training of less than two minutes with v5 or v5x4 saves a policy every 3 seconds and at the end, so that the evaluation takes about 5
+# minutes. `--ckpt_minutes 0` after MINUTES saves a policy every 10 iterations. A longer training saves a policy every 15 seconds.
+# The training needs `. tools/fast_env.sh`. The evaluation runs in the environment of `python`. A preset for N GPUs takes the first N of
+# CUDA_VISIBLE_DEVICES (default 0,1,2,3).
 set -u
-P=${1:?form}; LOG=${2:?log dir}; SEED=${3:-0}; MIN=${4:-15}; PY=${PY_TRAIN:-python}
-for a in "${@:5}"; do case "$a" in --form|--form=*|--log_dir|--log_dir=*|--seed|--seed=*|--minutes|--minutes=*|--eval_n|--eval_n=*)
-  echo "run_best.sh: $a is set by FORM LOG_DIR SEED MINUTES (the evaluation runs once after the training)"; exit 2 ;; esac; done
-case "$P" in
-  best4|best4r|fullret4|sim2real4) N=4; FINE="--ckpt_minutes 0" ;;
-  best3|best3r)                  N=3; FINE="--ckpt_minutes 0" ;;
-  best2)                         N=2; FINE="--ckpt_minutes 0" ;;
-  best1|fullret1|sim2real1)      N=1; FINE="--log_every 25 --ckpt_minutes 0" ;;
-  *) echo "run_best.sh: unknown form $P (best1, best2, best3, best3r, best4, best4r, fullret1, fullret4, sim2real1, sim2real4)"; exit 2 ;;
+PRESET=${1:?preset}; LOG=${2:?folder}; SEED=${3:-0}; PY=${PY_TRAIN:-python}
+case "$PRESET" in
+  v5|best1|fullret1|sim2real1) N=1 ;;
+  best2) N=2 ;;
+  best3) N=3 ;;
+  v5x4|best4|best4r|fullret4|sim2real4) N=4 ;;
+  *) echo "run_best.sh: unknown preset $PRESET (v5, v5x4, best1, best2, best3, best4, best4r, fullret1, fullret4, sim2real1, sim2real4)"; exit 2 ;;
 esac
-NV=$(echo "${CUDA_VISIBLE_DEVICES:-0,1,2,3}" | awk -F, '{ print NF }')
-[ "$NV" -ge "$N" ] || { echo "run_best.sh: $P needs $N cards, CUDA_VISIBLE_DEVICES names $NV"; exit 2; }
+case "$PRESET" in v5) MIN=${4:-0.93} ;; v5x4) MIN=${4:-0.45} ;; *) MIN=${4:-15} ;; esac
+for a in "${@:5}"; do case "$a" in --form|--form=*|--log_dir|--log_dir=*|--seed|--seed=*|--minutes|--minutes=*|--eval_n|--eval_n=*)
+  echo "run_best.sh: $a comes from PRESET FOLDER SEED MINUTES, and the evaluation runs once at the end"; exit 2 ;; esac; done
+GPUS=${CUDA_VISIBLE_DEVICES:-0,1,2,3}
+[ "$(echo "$GPUS" | awk -F, '{ print NF }')" -ge "$N" ] || { echo "run_best.sh: $PRESET needs $N GPUs, CUDA_VISIBLE_DEVICES is $GPUS"; exit 2; }
 case "$LOG" in /*) ;; *) LOG="$PWD/$LOG" ;; esac
-[ -e "$LOG" ] && { echo "run_best.sh: $LOG exists, give a new folder (two runs in one folder mix their checkpoints and evaluation rows)"; exit 2; }
+[ -e "$LOG" ] && { echo "run_best.sh: $LOG exists already, please give a new folder"; exit 2; }
 cd "$(dirname "$0")" || exit 9
-[ -f native/bin/libxtk.so ] && [ -f native/bin/libxsdev.so ] || bash native/build_xtk.sh "$("$PY" -c 'import sys; print(sys.prefix)')" > /dev/null 2>&1 || { echo "run_best.sh: native/build_xtk.sh failed (the forms need the native kernels)"; exit 3; }
-export CUDA_VISIBLE_DEVICES=$(echo "${CUDA_VISIBLE_DEVICES:-0,1,2,3}" | cut -d, -f1-"$N")
-GRID="--ckpt_minutes 0.25"
-[ "$(awk -v m="$MIN" 'BEGIN { print (m < 2) }')" = 1 ] && GRID="$FINE"
-"$PY" train.py --form "$P" --seed "$SEED" --minutes "$MIN" $GRID --eval_n 0 --log_dir "$LOG" "${@:5}" || exit $?
+[ -f native/bin/libxtk.so ] && [ -f native/bin/libxsdev.so ] || bash native/build_xtk.sh "$("$PY" -c 'import sys; print(sys.prefix)')" || { echo "run_best.sh: native/build_xtk.sh failed"; exit 3; }
+export CUDA_VISIBLE_DEVICES=$(echo "$GPUS" | cut -d, -f1-"$N")
+SAVE="--ckpt_minutes 0.25"
+if [ "$(awk -v m="$MIN" 'BEGIN { print (m < 2) }')" = 1 ]; then
+  case "$PRESET" in
+    v5|v5x4) SAVE="--ckpt_minutes 0.05" ;;
+    best1|fullret1|sim2real1) SAVE="--ckpt_minutes 0 --log_every 25" ;;
+    *) SAVE="--ckpt_minutes 0" ;;
+  esac
+fi
+"$PY" train.py --form "$PRESET" --seed "$SEED" --minutes "$MIN" $SAVE --eval_n 0 --log_dir "$LOG" "${@:5}" || exit $?
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES%%,*}"
 python -m xsoma.evaluate "$LOG"

@@ -104,6 +104,11 @@ GAIT_FREQ = (0.8, 1.2)  # Hz: 1 / gait_period (a period of 1 s), plus or minus a
 STAND_PHASE = math.pi  # the gait phase of both feet while standing
 
 
+def wrong_speeds(key, n):
+    """(n, 6 + J) changes of the root's and the joints' speeds, uniform within WRONG_SPEEDS."""
+    return jax.random.uniform(key, (n, 6 + J), minval=-1.0, maxval=1.0) * jnp.repeat(jnp.asarray(WRONG_SPEEDS), np.array([3, 3, J]), total_repeat_length=6 + J)
+
+
 def sample_commands(key, n):
     """Draw n commands [vx, vy, wz] and gait frequencies; every resample redraws both (spec 5)."""
     kc, ks, kf = jax.random.split(key, 3)
@@ -241,42 +246,15 @@ def reward(terms, cfg: RewardCfg, penalty_scale):
     return sum(weighted(terms, cfg, penalty_scale).values())
 
 
-def imag_return(r, d, alive_before, disc, term_credit=-1.0):
-    """Preserve hard rewards. term_credit: -1 original, >=0 replace first-death continuation by term_credit,
-    -2 exact positive-continuation gate (detach negative continuations only, bitwise identical forward)."""
-    if term_credit == -1.0 or (term_credit < 0.0 and term_credit != -2.0):
-        return (disc * alive_before * r).sum(0)
+def imag_return(r, alive_before, disc, term_credit):
+    """The discounted return of the imagined rollouts. r: the rewards of all steps, alive_before: 1 up to the first fall, then 0. The value
+    is exact. In the backward pass, a fall has the gradient of losing the return `term_credit` (--pi_term_credit)."""
     sg = jax.lax.stop_gradient
-    if term_credit == -2.0:
-        deaths = jnp.cumsum((d > 0.5).astype(jnp.int32), 0)
-        deaths_before = jnp.concatenate((jnp.zeros_like(deaths[:1]), deaths[:-1]), 0)
-        post_cont = (((deaths_before == 1).astype(r.dtype)) * disc * r).sum(0)
-        w_r = disc * alive_before * r
-        rem_alive = jnp.cumsum(w_r[::-1], 0)[::-1] - w_r
-        d_eff = jnp.where((d > 0.5) | (sg(rem_alive) > 0.0), d, sg(d))
-        alive_e = jnp.cumprod(1.0 - d_eff, 0)
-        ab_e = jnp.concatenate((jnp.ones_like(alive_e[:1]), alive_e[:-1]), 0)
-        dead = ab_e < 0.5
-        proxy = sg(jnp.where(dead, jnp.where(post_cont[None] > 0.0, r, 0.0), r))
-        b = sg(ab_e)
-        return (disc * (b * r + (ab_e - b) * proxy)).sum(axis=0)
     dead = alive_before < 0.5
     first = dead & ~jnp.concatenate((jnp.zeros_like(dead[:1]), dead[:-1]), axis=0)
     proxy = sg(jnp.where(dead, term_credit * first.astype(r.dtype), r))
     b = sg(alive_before)
     return (disc * (b * r + (alive_before - b) * proxy)).sum(axis=0)
-
-
-def dense_tracking(v_b, w_b, cmd, gain, w_lin, w_ang, scale, cur):
-    """--track_dense: a pseudo-Huber tracking penalty, added to the IMAGINED reward only (never to the evaluator or the logs).
-    The task's tracking terms exp(-e^2 / 0.25) are flat for a large velocity error e, so a policy that does not walk yet gets
-    no pull towards the command. sqrt(1 + e^2 / 0.25) - 1 keeps a slope there (same scale and weights as the Gaussian terms).
-    It is a start aid: its weight falls with the penalty curriculum, from `gain` at the curriculum's first scale to zero at its
-    full scale, so the long run is trained on the published reward alone (same end level, no unbounded term late)."""
-    gain = gain * (cur.max - scale) / (cur.max - cur.initial)
-    rho = lambda e2: jnp.sqrt(1.0 + e2 / 0.25) - 1.0  # noqa: E731
-    e_lin, e_ang = jnp.sum(jnp.square(cmd[:, :2] - v_b[:, :2]), -1), jnp.square(cmd[:, 2] - w_b[:, 2])
-    return -gain * DT * (w_lin * rho(e_lin) + w_ang * rho(e_ang))
 
 
 # ------------------------------------------------------------------ curriculum (spec 10)
@@ -322,6 +300,7 @@ GAIN_SCALE = (0.9, 1.1)  # kp and kd per (env, joint), every reset
 MAX_DELAY = 1  # action delay in policy steps, U{0, 1} per env at every reset
 PUSH_INTERVAL = (5.0, 10.0)  # s between pushes, per env; a push overwrites the root's world (vx, vy) with U[-1, 1] each
 PUSH_VEL = 1.0
+WRONG_SPEEDS = (0.6, 1.2, 1.5)  # largest change per axis of the root's speed (m/s), its turning (rad/s) and the joint speeds (rad/s)
 
 # ------------------------------------------------------------------ resets (spec 8)
 SPAWN_HEIGHT = 0.8  # pelvis height above the tile origin (the terrain at the spawn point is not looked up)

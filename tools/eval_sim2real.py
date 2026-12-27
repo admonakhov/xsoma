@@ -1,12 +1,10 @@
-"""11-test harsh 500 Hz elliptic-contact rough-terrain MuJoCo sim2real stress suite for XSoma checkpoints.
+"""Eleven tests of a policy under conditions that a real robot can meet (MuJoCo on the CPU).
 
-Tests a checkpoint on full MuJoCo C physics at 500 Hz (dt=0.002, cone=ELLIPTIC, impratio=10,
-iterations=100, ls_iterations=50, integrator=IMPLICITFAST) on rough terrain across latency (0-40 ms),
-friction (0.45-1.20), mass (1.12x), PD gain mismatch (+-15%), +3 deg IMU bias + observation noise,
-and velocity pushes. Reports survival, linear velocity tracking error, and action smoothness (rms_da, rms_jerk).
+    python tools/eval_sim2real.py POLICY.npz [--terrain_scale 0.5] [--seconds 10] [--speed_limit 0]
 
-Usage:
-    python tools/eval_sim2real.py path/to/0007.npz [--terrain_scale 0.5] [--seconds 10.0] [--speed_limit 0]
+The simulation has 500 steps per second and elliptic friction cones, on rough terrain. The tests change the delay (0 to 40 ms), the friction (0.45
+to 1.2), the mass (+12 %), the PD gains (+-15 %) and the measured orientation (3 degrees, with noise), or push the robot. The script prints for
+each test whether the robot stays upright, the velocity error, and how much the actions change from step to step.
 """
 
 from __future__ import annotations
@@ -62,8 +60,7 @@ def eval_ckpt(ckpt: str, terrain_scale: float = 0.5, seconds: float = 10.0, spee
     if steps > 350:
         cmds[250:350] = [0.0, 0.5, -0.3]
 
-    print(f"\n=== XSOMA 500Hz ELLIPTIC SIM2REAL SUITE: {os.path.basename(ckpt)} "
-          f"(terrain_scale={terrain_scale}, speed_lim={speed_limit}, {seconds}s) ===")
+    print(f"{os.path.basename(ckpt)}, terrain x{terrain_scale}, {seconds} s per test" + (", motor torque falls with the speed" if speed_limit else ""))
     passed = 0
     for name, tc in TESTS:
         m = scene.spec(terrain=tr, visual=False).compile()

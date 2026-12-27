@@ -1,8 +1,8 @@
 #!/bin/bash
-# Build/activate the NablaEngine training environment for v2 forms. SOURCE it:  . tools/fast_env.sh
-# Builds once in ~/.xm_fast (or $XM_FAST): Python 3.12 with requirements.txt pins, nablaengine 1.0.5
-# (--no-deps), and nvcc 12.8 from conda-forge. Exports PY_TRAIN, NVCC, DK_ENGINE, and updates PATH.
-# Evaluation stays in the pinned Python 3.11 environment (python in PATH).
+# The environment for the training with NablaEngine. Source it:  . tools/fast_env.sh
+# The first time, it installs Python 3.12 with the packages of requirements.txt, NablaEngine 1.0.5, and nvcc 12.8 from conda-forge
+# into ~/.xm_fast (or $XM_FAST). It needs uv. It sets PY_TRAIN, NVCC, DK_ENGINE and PATH.
+# The evaluation runs in the environment of `python` (Python 3.11, requirements.txt).
 _XM_F=${XM_FAST:-$HOME/.xm_fast}
 _XM_R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 mkdir -p "$_XM_F"

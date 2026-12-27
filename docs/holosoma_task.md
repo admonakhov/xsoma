@@ -55,7 +55,7 @@ runs every control step.
 | Isaac Sim (preset default) | `H/data/robots/g1/g1_29dof.urdf` converted to USD at start-up (`usd_file=None`, `force_usd_conversion=True`) | `H/config_values/robot.py:539-540`; `H/simulator/isaacsim/isaacsim_articulation_cfg.py:174-201` |
 | MuJoCo classic / MJWarp | `H/data/robots/g1/g1_29dof.xml` (MJCF) via `MjSpec.from_file`, attached with prefix `robot_` | `H/config_values/robot.py:541`; `H/simulator/mujoco/scene_manager.py:337-389` |
 
-- URDF provenance: "G1 model from https://github.com/WhoKnowsssss/tracking_implementation" (`g1_29dof.urdf:3`).
+- URDF provenance: the G1 model of the repository `WhoKnowsssss/tracking_implementation`, which is no longer public (`g1_29dof.urdf:3`).
   MJCF provenance: Unitree MJCF from the `qiayuanl/unitree` docker image plus added actuators (`g1_29dof.xml:1-10`).
 - `main_mesh_collision_halfspherehand.urdf` is **not** used by the locomotion presets; it is only referenced
   by `g1_29dof_w_object` (`H/config_values/robot.py:1110-1121`) for the whole-body-tracking-with-object

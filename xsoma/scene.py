@@ -1,4 +1,4 @@
-"""The MuJoCo scene of Holosoma's G1 velocity task (upstream 79ba714, `simulator/mujoco/scene_manager.py`): the robot on the
+"""The MuJoCo scene of Holosoma's G1 velocity task (commit 79ba714, `simulator/mujoco/scene_manager.py`): the robot on the
 terrain, as the MjModel that the simulator (sim.py) runs. `build` compiles the scene and `spec` returns it before compilation.
 
 Holosoma's MuJoCo backends compile: a world with timestep 0.005 and MuJoCo's default solver options (Euler, Newton, 100
@@ -12,7 +12,7 @@ Here the terrain is one heightfield per terrain tile, each centered on its tile,
 is that MuJoCo Warp's heightfield collision loses float32 precision with the distance from the heightfield's center. On
 Holosoma's single 160 x 240 m field, robots on the corner tiles blow up: 511 of 512 robots within 20 s under violent random
 actions and 10 of 512 under normal ones, against 14 and 0 on the central tiles. With one field per tile it is 12 and 0 on the
-corner tiles (tools/stress_sim.py). Holosoma's README reports the same failure for PPO on MuJoCo Warp at full terrain scale.
+corner tiles. Holosoma's README reports the same failure for PPO on MuJoCo Warp at full terrain scale.
 
 An explicit pair names one terrain geom, and there are now many (one per tile, and the border). So the sole pairs become dynamic
 contacts between the sole geoms and every terrain geom: the sole geom gets priority, so its contacts use the pairs' parameters
@@ -20,24 +20,24 @@ contacts between the sole geoms and every terrain geom: the sole geom gets prior
 (tests/test_scene.py), and friction randomization writes the sole geoms' friction.
 
 Options of `build` and `spec`:
-  foot      "capsules" (Holosoma's 7 thin capsules per sole) or "box" (RL-X's G1 box foot: half-sizes 0.095 x 0.027 x 0.008
-            at (0.04, 0, -0.0274) in the ankle-roll frame, same sole height), with the same contact parameters
-  terrain   None for a plane, or a `terrain.Terrain` (heightfield samples exactly one pixel apart)
-  tiles     False: one heightfield for the whole terrain (Holosoma's layout, for comparisons)
-  pairs     True: keep the explicit pairs (needs a single terrain geom; Holosoma's structure, for the equivalence test)
-  visual    False drops the visual meshes (never collide; MuJoCo would still place them every step)
-  sensors   False drops the MJCF's IMU and lidar-frame sensors: the task reads qpos / qvel, and the accelerometer would cost
-            a post-constraint pass (cacc, cfrc_int, cfrc_ext) every substep
+  terrain         None for a plane, or a terrain.Terrain (samples of a heightfield, one pixel apart)
+  tiles           False: one heightfield for the whole terrain, as in Holosoma (for tests)
+  pairs           True: keep the explicit pairs of the soles. Only for a single terrain geom
+  visual          False: without the visual meshes, which never touch anything
+  sensors         False: without the sensors of the MJCF. The task doesn't read them, and the accelerometer costs time in every physics step
+  self_collision  True: contacts between the parts of the robot too, which Holosoma's task doesn't have
 """
 
 from __future__ import annotations
 
 import os
 
-import mujoco
 import numpy as np
 
 from . import terrain as terrain_mod
+from .lazy import Lazy
+
+mujoco = Lazy("mujoco")
 
 # Holosoma's G1 MJCF, unmodified; the environment variable XSOMA_G1_XML overrides the path. Its visual meshes (assets/meshes,
 # tools/download_meshes.sh) are only loaded with visual=True.
@@ -46,7 +46,6 @@ G1_XML = os.environ.get("XSOMA_G1_XML") or os.path.join(os.path.dirname(os.path.
 FLOOR = {"friction": [0.7, 0.005, 0.001], "solimp": [0.99, 0.99, 0.01, 0.5, 2], "solref": [0.001, 1]}  # Holosoma's terrain geom
 # Holosoma's explicit sole-floor pairs; friction is (sliding twice, torsional, rolling twice), as in MuJoCo's <pair>
 PAIR = {"friction": [0.8, 0.8, 0.005, 0.0001, 0.0001], "solref": [0.01, 1], "solimp": [0.9, 0.95, 0.001, 0.5, 2], "condim": 3}
-BOX_FOOT = {"size": [0.095, 0.027, 0.008], "pos": [0.04, 0.0, -0.0274]}  # half-sizes, and position in the ankle-roll frame
 BASE = 0.1  # heightfield depth below its lowest sample
 
 
@@ -85,15 +84,14 @@ def _terrain_geoms(world, terrain: terrain_mod.Terrain, tiles: bool):
     return geoms
 
 
-def build(foot: str = "capsules", terrain: terrain_mod.Terrain | None = None, tiles: bool = True, pairs: bool = False, visual: bool = False,
-          sensors: bool = False, iterations: int = 100, ls_iterations: int = 50, ccd_tolerance: float = 1e-6, xml: str = G1_XML) -> mujoco.MjModel:  # fmt: skip
+def build(terrain: terrain_mod.Terrain | None = None, **options) -> mujoco.MjModel:
     """Compile the scene of `spec`, which takes the same options."""
-    return spec(foot, terrain, tiles, pairs, visual, sensors, iterations, ls_iterations, ccd_tolerance, xml).compile()
+    return spec(terrain, **options).compile()
 
 
-def spec(foot: str = "capsules", terrain: terrain_mod.Terrain | None = None, tiles: bool = True, pairs: bool = False, visual: bool = False,
-         sensors: bool = False, iterations: int = 100, ls_iterations: int = 50, ccd_tolerance: float = 1e-6, xml: str = G1_XML) -> mujoco.MjSpec:  # fmt: skip
-    """The scene before compilation (with build's options), for example to restyle it for rendering."""
+def spec(terrain: terrain_mod.Terrain | None = None, tiles: bool = True, pairs: bool = False, visual: bool = False, sensors: bool = False,
+         self_collision: bool = False, iterations: int = 100, ls_iterations: int = 50, ccd_tolerance: float = 1e-6, xml: str = G1_XML) -> mujoco.MjSpec:  # fmt: skip
+    """The scene before it is compiled, for example to change its look for rendering."""
     world = mujoco.MjSpec()
     world.copy_during_attach = True
     world.option.timestep = 0.005
@@ -118,20 +116,8 @@ def spec(foot: str = "capsules", terrain: terrain_mod.Terrain | None = None, til
     if not sensors:
         for s in list(robot.sensors):
             robot.delete(s)
-    if foot == "box":  # replace the capsule soles and their pairs by one box per foot
-        for p in list(robot.pairs):
-            robot.delete(p)
-        for g in [g for g in robot.geoms if "foot" in g.name and g.name.endswith("_collision")]:
-            robot.delete(g)
-        for side in ("left", "right"):
-            body = robot.body(f"{side}_ankle_roll_link")
-            body.add_geom(name=f"{side}_foot_box", type=mujoco.mjtGeom.mjGEOM_BOX, size=BOX_FOOT["size"], pos=BOX_FOOT["pos"])
-            if pairs:
-                robot.add_pair(name=f"{side}_foot_box_floor", geomname1=f"{side}_foot_box", geomname2="floor", **PAIR)
-    elif foot != "capsules":
-        raise ValueError(f"foot must be 'capsules' or 'box', not {foot!r}")
     if not pairs:  # sole contacts with every terrain geom, with the explicit pairs' parameters
-        soles = {p.geomname1 for p in robot.pairs} | {f"{s}_foot_box" for s in ("left", "right") if foot == "box"}
+        soles = {p.geomname1 for p in robot.pairs}
         for p in list(robot.pairs):
             robot.delete(p)
         for g in robot.geoms:
@@ -139,11 +125,10 @@ def spec(foot: str = "capsules", terrain: terrain_mod.Terrain | None = None, til
                 g.priority, g.condim = 1, PAIR["condim"]  # priority makes MuJoCo use this geom's parameters in its contacts
                 g.friction = [PAIR["friction"][0], PAIR["friction"][2], PAIR["friction"][3]]  # (sliding, torsional, rolling)
                 g.solref, g.solimp = PAIR["solref"], PAIR["solimp"]
-    # Holosoma's self-collision switch: robot geoms (contype 1) get conaffinity 2, so they hit the terrain (contype 2,
-    # conaffinity 1) but not each other
+    # conaffinity 2: contacts with the terrain only, 3: with the terrain and the robot
     for g in robot.geoms:
-        if g.contype == 1 and g.conaffinity == 1:
-            g.conaffinity = 2
+        if g.contype == 1 and g.conaffinity in (1, 2):
+            g.conaffinity = 3 if self_collision else 2
     world.attach(robot, frame=world.worldbody.add_frame(), prefix="robot_")
     return world
 

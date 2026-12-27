@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 .venv/
 runs/
+rollout.npz
+walk.gif
 assets/meshes/
 native/bin/
 .DS_Store

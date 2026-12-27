@@ -1,30 +1,28 @@
-"""Holosoma's G1 velocity task (task.py) on MuJoCo Warp through MJX: N worlds, one jitted function per policy step.
+"""Holosoma's G1 velocity-tracking task (task.py) in a simulator: N environments, one compiled function per policy step.
 
-This is the simulator of training (collection) and of evaluation. Imagination does not run it, but shares its `view_state`
-(forward kinematics and terrain heights), so both read the task's quantities from a state in the same way.
+The training simulates in NablaEngine and the evaluation in MuJoCo Warp (SimCfg.physics). The imagined rollouts don't simulate, but use the same
+`view_state` (forward kinematics and heights over the terrain).
 
 A step, in the order of Holosoma's BaseTask.step (docs/holosoma_task.md, spec 0):
-  1. the raw action is stored; clip(a, +-100), delayed by the env's 0 or 1 policy steps, drives the PD law
-  2. 4 physics substeps of 5 ms, the PD torques recomputed from the current q, qd before each; MuJoCo clamps them to the
-     motors' ctrlrange (hip roll at 88 N m, as on Holosoma's MuJoCo backends; the task's own clip is 139)
-  3. episode counter + 1; terminations: a net contact force above 1 N on a pelvis, hip or shoulder link after the last
-     substep, or a counter past 1000 (time-out); rewards of the final state, with the command and gait phase the policy saw
-     and the current penalty scale
-  4. finished envs reset (pose, velocities, PD gain scales, delay, command, gait offsets, push schedule); the average episode
-     length and the penalty scale update (every step, one scale for all envs)
-  5. the gait phase from the episode counter and the current command, then commands resample every 500 steps (on a reset
-     step twice: the first draw only decides that step's stand phase)
-  6. pushes overwrite the root's world xy velocity; observations of the new state (actor with noise, critic without)
-The start-up randomization (link masses and inertias, torso mass and CoM, friction) lives in per-world model fields.
+  1. Clip the action to +-100. The motors receive it 0 or 1 policy steps late.
+  2. Simulate 4 physics steps of 5 ms, with new PD torques before each. MuJoCo clips them to the limits of the motors (hip roll: 88 N m, as in
+     Holosoma's MuJoCo backends. The limit in the task is 139).
+  3. Increase the step counter. The episode ends if a contact force above 1 N acts on the pelvis, a hip or a shoulder after the last physics
+     step, or after 1000 steps. The reward uses the final state, the command and the gait phase that the policy saw, and the current scale of
+     the penalties.
+  4. Reset the finished environments (pose, velocities, PD gains, delay, command, gait, time of the next push). Update the average episode length
+     and the scale of the penalties, which is one number for all environments.
+  5. Compute the gait phase with the current command. Draw new commands every 500 steps.
+  6. Push: replace the horizontal velocity of the pelvis. Compute the observations of the new state (with noise for the actor).
+The masses, the torso's center of mass and the friction are drawn once per environment, at the start.
 
-Deviations from Holosoma on its MuJoCo Warp backend:
-  - The terrain is one heightfield per tile, because MuJoCo Warp's collision with Holosoma's single heightfield is numerically
-    unstable far from its center (scene.py). It is not stretched by n / (n - 1), so physics and foot heights share one surface
-    (terrain.py).
-  - The explicit sole-floor pairs become equivalent priority contacts (scene.py).
-  - `sole_friction` (default on) randomizes the soles' friction too. Holosoma's MuJoCo backends leave it at 0.8, because their
-    randomization writes geom_friction, which explicit pairs ignore.
-  - A time-out on a step that also ends in contact counts as a termination.
+Differences to Holosoma in MuJoCo Warp:
+  - The terrain is one heightfield per tile, because contacts far from the center of a heightfield are inaccurate in MuJoCo Warp (scene.py).
+    It isn't stretched by n / (n - 1), so the contacts and the heights in the reward see the same surface (terrain.py).
+  - The explicit contact pairs of the soles are contacts with priority and the same parameters (scene.py).
+  - `sole_friction` also randomizes the friction of the soles. In Holosoma it stays at 0.8 in MuJoCo, because explicit pairs ignore the friction of
+    the geoms, which its randomization changes.
+  - If the time of an episode ends in a step with a forbidden contact, the step counts as a fall.
 """
 
 from __future__ import annotations
@@ -34,62 +32,51 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import mujoco
 import numpy as np
-import warp as wp
-from mujoco import mjx
 
 from . import scene, task
 from . import terrain as terrain_mod
 from .kin import Kinematics
+from .lazy import Lazy
 from .rot import mv3, quat_to_mat, tr3
 
 
 @dataclasses.dataclass(frozen=True)
 class SimCfg:
     num_envs: int = 4096
-    terrain: str = "mix"  # mix: Holosoma's terrain_locomotion_mix (heightfield) | plane
-    terrain_scale: float = 1.0  # Holosoma's terrain scale_factor (its MuJoCo Warp PPO runs need 0.5)
-    foot: str = "capsules"  # capsules: Holosoma's MJCF soles | box: RL-X's box feet
+    terrain: str = "mix"  # mix: Holosoma's terrain_locomotion_mix | plane
+    terrain_scale: float = 1.0  # Holosoma's scale factor of the terrain
     preset: str = "ppo"  # rewards and penalty curriculum: ppo (g1_29dof) | fast_sac (g1_29dof_fast_sac)
-    sole_friction: bool = True  # friction randomization reaches the soles (Holosoma's MuJoCo backends: fixed 0.8)
-    random_start: bool = False  # PPO's init_at_random_ep_len: initial episode counters uniform in [0, 1000)
-    stagger: bool = False  # the episode after a fall (and the first one) times out at a step drawn from U{1..1000}, so the
-    #                        worlds' time-outs stay spread. Without it the falls of the first iterations set all counters to
-    #                        zero together and almost all worlds time out inside 200 iterations, once per 1001 (TRACK-NABLA)
-    nconmax: int = 96  # contacts per world (the size of Holosoma's MuJoCo Warp contact pool)
-    njmax: int = 576  # constraint rows per world (Holosoma: max(6 x 96, 4 nv))
-    naccdmax: int = 0  # heightfield (CCD) contacts per world; 0: nconmax
-    iterations: int = 100  # Newton iterations and line-search iterations: MuJoCo's defaults, which Holosoma keeps
+    sole_friction: bool = True  # also randomize the friction of the soles (Holosoma's MuJoCo backends: 0.8)
+    random_start: bool = False  # the first episodes start at a random step (init_at_random_ep_len of Holosoma's PPO)
+    stagger: bool = False  # the first episode and every episode after a fall end after a random number of steps, U{1..1000}. Otherwise the falls of
+    #                        the first iterations reset all counters at about the same time, and later almost all episodes end together
+    push_stagger: int = 0  # 1: the first push of an episode comes after a random part of the push interval
+    seed: int = 42  # of the terrain and the start places. The other random numbers come from the key of `init`
+    iterations: int = 100  # iterations of the Newton solver and its line search. The defaults of MuJoCo, which Holosoma keeps
     ls_iterations: int = 50
-    ccd_tolerance: float = 1e-6  # GJK / EPA tolerance of the heightfield collisions (MuJoCo's default)
-    tiles: bool = True  # one heightfield per terrain tile (scene.py: a single 160 x 240 m field is numerically unstable)
-    seed: int = 42  # terrain layout and env origins; the start-up randomization uses the key passed to init
-    # ---- physics call (machinery, the same MuJoCo Warp step: xsoma/thin.py)
-    phys_call: str = "mjx"  # mjx (reference: 4 MJX steps per policy step) | thin (one direct MuJoCo Warp call per policy step)
-    phys_fuse: int = 0  # thin: 1 = the three backward tree passes as one kernel each, 2 = also 9 instead of 12 launches per solver trip
-    physics: str = "mjwarp"  # mjwarp: MuJoCo Warp through MJX (the reference) | nabla: NablaEngine's generated CUDA (Sim._init_nabla)
-    nabla_mode: str = "analytic"  # NablaEngine's heightfield contact rule: analytic | native (docs/terrain.md of NablaEngine)
-    nabla_cap_points: int = 3  # NablaEngine, mode analytic: heightfield sample points per capsule (TerrainConfig.cap_points)
-    nabla_nconmax: int = 96  # NablaEngine: contacts PER WORLD. Its capacity is per world, not a shared pool of N x nconmax, so it
-    nabla_njmax: int = 576  # does not follow nconmax / njmax (the pools 32 / 320 of a MuJoCo Warp run end NablaEngine with an
-    #                         illegal memory access, MEASURED on H200). The capacity does not change the step time (MEASURED).
-    # ---- opt-in sim2real knobs (defaults = exact published behavior, zero overhead)
-    delay_max_substeps: int = 0  # 0: stock {0, 1} policy-step delay; >0: substep-exact U{0..N} substeps (6 = 0..30 ms)
-    speed_limit: int = 0  # 1: asymmetric DC motor torque-speed roll-off in task.torques
-    track_prev2: bool = False  # carry a_prev2 in State (auto-enabled when delay_max_substeps > 4 or w_action_jerk != 0)
-    gain_scale: tuple[float, float] = task.GAIN_SCALE  # per-episode kp/kd DR range
-    friction_range: tuple[float, float] = task.FRICTION  # setup friction DR range
-    mass_scale: tuple[float, float] = task.MASS_SCALE  # setup link mass/inertia DR range
-    push_stagger: int = 0  # 1: initialize push_t ~ U[0, push_at) on init and reset so pushes start immediately
+    physics: str = "mjwarp"  # mjwarp: MuJoCo Warp through MJX | nabla: NablaEngine (Sim._init_nabla)
+    nconmax: int = 96  # MuJoCo Warp: contacts per environment, as in Holosoma
+    njmax: int = 576  # MuJoCo Warp: constraint rows per environment (Holosoma: max(6 x 96, 4 nv))
+    ccd_tolerance: float = 1e-6  # MuJoCo Warp: tolerance of the contacts with the heightfields
+    nabla_cap_points: int = 3  # NablaEngine: contact points per capsule on the terrain
+    nabla_nconmax: int = 96  # NablaEngine: contacts per environment. It crashes if they don't suffice. More don't cost time
+    nabla_njmax: int = 576  # NablaEngine: constraint rows per environment
+    # for a real robot
+    delay_max_substeps: int = 0  # above 0: the actions arrive U{0..N} physics steps late, 0: 0 or 1 policy step
+    speed_limit: int = 0  # 1: the largest torque of a motor falls with its speed (task.torques)
+    track_prev2: bool = False  # keep the action before the last one
+    gain_scale: tuple[float, float] = task.GAIN_SCALE  # ranges of the randomized PD gains (per episode), friction and masses (at the start)
+    friction_range: tuple[float, float] = task.FRICTION
+    mass_scale: tuple[float, float] = task.MASS_SCALE
 
 
-wp.config.log_level = wp.LOG_WARNING  # no line per loaded MuJoCo Warp kernel
+mujoco = Lazy("mujoco")
+wp = Lazy("warp", lambda wp: setattr(wp.config, "log_level", wp.LOG_WARNING))  # no line per loaded MuJoCo Warp kernel
+mjx = Lazy("mujoco.mjx", lambda _: wp.config)
 
-WORLD_FIELDS = ("body_mass", "body_inertia", "body_ipos", "geom_friction")  # the model fields that differ between envs
-# |qvel| beyond this (m/s, rad/s) counts as a physics failure; under hard random actions, 99.99 % of the speeds stay below 200
-# (tools/stress_sim.py)
-DIVERGED = 1e3
+WORLD_FIELDS = ("body_mass", "body_inertia", "body_ipos", "geom_friction")  # the parts of the model that differ between the environments
+DIVERGED = 1e3  # a faster speed (m/s, rad/s) is a failure of the simulator. With violent random actions, 99.99 % of the speeds stay below 200
 
 
 class World(NamedTuple):
@@ -104,12 +91,11 @@ class World(NamedTuple):
     body_ipos: jax.Array  # (N, nbody, 3)
     geom_friction: jax.Array  # (N, ngeom, 3)
     heights: jax.Array  # (nx, ny) terrain heights in meters, shared ((1, 1) zeros for the plane)
-    model: mjx.Model  # the MuJoCo Warp model, shared (its per-world fields come from the fields above)
+    model: mjx.Model | None  # the shared MuJoCo Warp model. Its WORLD_FIELDS come from the fields above. None with NablaEngine
 
 
 class NbData(NamedTuple):
-    """The physics state of all envs with `physics="nabla"`: the three arrays that NablaEngine's step takes and returns. It
-    stands where MJX's Data stands in the State (same field names, same `replace`)."""
+    """The state of NablaEngine: the arrays that its step takes and returns. In MuJoCo Warp, State.data is MJX's Data instead."""
 
     qpos: jax.Array  # (N, nq)
     qvel: jax.Array  # (N, nv)
@@ -160,7 +146,7 @@ class Transition(NamedTuple):
     truncated: jax.Array  # (N,) time-out without contact
     diverged: jax.Array  # (N,) physics failure (non-finite or impossible velocities): terminated, not a valid transition
     parts: jax.Array  # (N, len(task.TERMS)) the reward's weighted terms
-    critic_final: jax.Array  # (N, 103) critic observation of the final state (for time-out bootstraps; XSoma has no critic)
+    critic_final: jax.Array  # (N, 103) critic observation of the final state (for a value of the state after a time-out)
     clearance: jax.Array  # (N, n) terrain clearance of the termination colliders (imagination's termination geometry)
     stats: dict
 
@@ -212,6 +198,7 @@ class Sim:
     def __init__(self, cfg: SimCfg = SimCfg()):
         self.cfg = c = cfg
         self.N = N = c.num_envs
+        self.given = None  # (heights, origin) while quick.py traces the start: values of the running program
         self.reward_cfg = {"ppo": task.PPO_REWARD, "fast_sac": task.FAST_SAC_REWARD}[c.preset]
         self.curriculum_cfg = {"ppo": task.PPO_CURRICULUM, "fast_sac": task.FAST_SAC_CURRICULUM}[c.preset]
         if c.terrain == "mix":
@@ -222,8 +209,7 @@ class Sim:
             self.terrain, self.heights = None, np.zeros((1, 1), np.float32)
         else:
             raise ValueError(f"terrain must be 'mix' or 'plane', not {c.terrain!r}")
-        self.m = m = scene.build(c.foot, self.terrain, tiles=c.tiles, iterations=c.iterations, ls_iterations=c.ls_iterations,
-                                 ccd_tolerance=c.ccd_tolerance)  # fmt: skip
+        self.m = m = scene.build(self.terrain, iterations=c.iterations, ls_iterations=c.ls_iterations, ccd_tolerance=c.ccd_tolerance)
         joints = tuple(m.joint(j).name.removeprefix("robot_").removesuffix("_joint") for j in range(1, m.njnt))
         assert joints == task.DOF, f"joint order {joints} != task.DOF"
         assert [int(m.actuator_trnid[i, 0]) for i in range(m.nu)] == list(range(1, m.njnt)), "one motor per joint, in joint order"
@@ -247,39 +233,27 @@ class Sim:
         self.mass_ids = np.asarray([m.body(f"robot_{b}").id for b in task.MASS_BODIES])
         self.torso = m.body("robot_torso_link").id
 
-        self.thin = None  # thin: MuJoCo Warp called directly, one Warp call per policy step (xsoma/thin.py)
         if c.physics == "nabla":
-            assert c.phys_call == "mjx", "--phys_call thin is a MuJoCo Warp call: it cannot go with --physics nabla"
-            self.mx = self.dx = self.axes = None  # no MuJoCo Warp model or data: the engine holds its own constants
+            self.mx = None
             self._init_nabla()
             return
         if c.physics != "mjwarp":
             raise ValueError(f"physics must be 'mjwarp' or 'nabla', not {c.physics!r}")
         self.mx = mjx.put_model(m, impl="warp")
-        self.dx = mjx.make_data(m, impl="warp", naconmax=N * c.nconmax, njmax=c.njmax, naccdmax=N * (c.naccdmax or c.nconmax))
-        # vmap axes of the model: only the start-up randomized fields differ per world, the rest is shared
+        self.dx = mjx.make_data(m, impl="warp", naconmax=N * c.nconmax, njmax=c.njmax, naccdmax=N * c.nconmax)
+        # the axes for vmap: only WORLD_FIELDS differ between the environments
         self.axes = jax.tree.map(lambda _: None, self.mx).tree_replace({k: 0 for k in WORLD_FIELDS})
-        assert c.phys_call in ("mjx", "thin"), "--phys_call must be mjx or thin"
-        if c.phys_call == "thin":
-            from .thin import ThinPhysics
 
-            self.thin = ThinPhysics(m, N, c.nconmax, c.njmax, c.naccdmax, self.term_slot, jax.devices()[0], fuse=c.phys_fuse)
-
-
-    # ------------------------------------------------------------------ NablaEngine (TRACK-NABLA)
+    # ------------------------------------------------------------------ NablaEngine
     def _init_nabla(self):
-        """NablaEngine's forest engine as the physics of the step (generated CUDA, called from JAX through XLA's FFI).
+        """Generate NablaEngine's CUDA code for this scene and load it. JAX calls it through XLA's FFI.
 
-        The engine model is the robot of this scene with Holosoma's explicit floor pairs (scene.spec(pairs=True) on a plane),
-        converted by nablaengine.envs.convert.to_engine. The terrain (the heightfield tiles and border boxes of the full scene)
-        is data of the engine, shared by all worlds: every robot geom with a floor pair collides with it, with that pair's
-        contact parameters. The start-up randomization goes in as per-world inputs: the friction of every pair, the torso's
-        mass, moments and CoM offset, and the mass and moments of task.MASS_BODIES.
+        The engine gets the robot with Holosoma's explicit contact pairs on a plane (scene.spec(pairs=True)). Every geom of such a pair also
+        touches the terrain, with the parameters of its pair. The terrain (the heightfields and the boxes of the border) is an input that all
+        environments share. The randomized quantities are inputs per environment.
 
-        Differences to the MuJoCo Warp path (so a run with this physics is not the same algorithm):
-          - heightfield contacts: sample points against the triangle below each point (mode analytic) or MuJoCo's prism rule
-            (mode native). MuJoCo Warp uses its general convex collision. Contacts with the border boxes are closed-form.
-          - the contact capacity is per world (nabla_nconmax contacts, nabla_njmax rows), not one pool of N x nconmax contacts.
+        In NablaEngine, a heightfield touches a geom at sample points of the geom, each against the triangle below it. MuJoCo Warp uses its
+        general algorithm for convex shapes. So the training and the evaluation have different contacts.
         """
         import os
 
@@ -291,18 +265,18 @@ class Sim:
         from nablaengine.params import PhysicsParams
 
         c, m0 = self.cfg, self.m
-        sp = scene.spec(foot=c.foot, terrain=None, pairs=True, iterations=c.iterations, ls_iterations=c.ls_iterations, ccd_tolerance=c.ccd_tolerance)
+        sp = scene.spec(pairs=True, iterations=c.iterations, ls_iterations=c.ls_iterations, ccd_tolerance=c.ccd_tolerance)
         sp.compile()
         m = convert.to_engine(sp.to_xml(), assets={}).model
         for k in ("timestep", "integrator", "cone", "solver", "iterations", "tolerance", "ls_iterations", "ls_tolerance", "impratio"):
             setattr(m.opt, k, getattr(m0.opt, k))
         assert m.nq == m0.nq and m.nv == m0.nv and m.nu == m0.nu, "the engine model has the scene's coordinates and motors"
-        pairs = list(range(m.npair))  # every pair takes the per-world friction: the randomization sets one value on every geom
+        pairs = list(range(m.npair))  # they all get the friction of their environment
         if not c.sole_friction:
-            raise ValueError("physics='nabla' needs sole_friction=True (one friction value per world for every contact)")
+            raise ValueError("NablaEngine has one friction per environment for all contacts, so it needs sole_friction")
         bodies = tuple(f"robot_{b}" for b in task.MASS_BODIES)
         params = PhysicsParams(("torso_mass", "torso_inertia", "body_inertial"), inertial_bodies=bodies)
-        ter_cfg = None if self.terrain is None else nb_terrain.TerrainConfig(geoms="body", mode=c.nabla_mode, cap_points=c.nabla_cap_points)
+        ter_cfg = None if self.terrain is None else nb_terrain.TerrainConfig(geoms="body", mode="analytic", cap_points=c.nabla_cap_points)
         self.nb_info = info = jax_ffi.init(model=m, foot_pairs=pairs, com_body="robot_torso_link", params=params, terrain=ter_cfg,
                                            max_contacts=c.nabla_nconmax, max_rows=c.nabla_njmax, contact_forces=True)  # fmt: skip
         if ter_cfg is not None:
@@ -323,8 +297,7 @@ class Sim:
         self.nb_pair_slot = np.asarray([name_slot.get(m.body(int(m.geom_bodyid[g2])).name, -1) if g2 >= 0 else -1 for _, g2 in pg], np.int32)
         assert set(self.nb_pair_slot[self.nb_pair_slot >= 0]) == set(range(len(self.collider_geoms))), "every termination collider has a contact pair"
         assert all(int(m.geom_bodyid[g2]) in term_body for (_, g2), s in zip(pg, self.nb_pair_slot) if s >= 0)
-        print(f"NablaEngine {info.get('engine')} engine: {m.nbody} bodies, {m.npair} pairs, {len(pg)} contact pair ids, capacity {info.get('maxcon')} contacts "
-              f"and {info.get('nefc')} rows per world, com words {self.nb_com_words}, terrain {'none' if ter_cfg is None else c.nabla_mode}, built {info.get('built')}", flush=True)  # fmt: skip
+        print(f"NablaEngine: {m.nbody} bodies, {len(pg)} contact pairs, up to {info.get('maxcon')} contacts and {info.get('nefc')} rows per environment", flush=True)
 
     def _nabla_com(self, world: World):
         """(N, com_words) per-world inputs of the engine: the torso's CoM offset, mass and moments, and mass, moments and a zero
@@ -410,11 +383,16 @@ class Sim:
         friction = tile(m.geom_friction)
         keep = np.isin(np.arange(m.ngeom), self.sole_geoms) & (not c.sole_friction)  # Holosoma's MuJoCo backends: soles stay at 0.8
         geom_friction = friction.at[:, :, 0].set(jnp.where(keep, friction[:, :, 0], mu[:, None]))
+        heights, origin = self.given or self.place()
+        return World(origin, mass, inertia, ipos, geom_friction, heights, self.mx)
+
+    def place(self):
+        """The seed's terrain heights and the envs' start places on it."""
         if self.terrain is None:
-            origin = np.zeros((N, 3), np.float32)
+            origin = np.zeros((self.N, 3), np.float32)
         else:
-            origin = terrain_mod.sample_env_origins(self.terrain, N, np.random.RandomState(c.seed)).astype(np.float32)
-        return World(jnp.asarray(origin), mass, inertia, ipos, geom_friction, jnp.asarray(self.heights), self.mx)  # mx: None with nabla
+            origin = terrain_mod.sample_env_origins(self.terrain, self.N, np.random.RandomState(self.cfg.seed)).astype(np.float32)
+        return jnp.asarray(self.heights), jnp.asarray(origin)
 
     def context(self, s: State):
         """(N, 72) dynamics context xi of each env: its PD gain scales, link mass scales, torso added mass and CoM offset,
@@ -478,19 +456,12 @@ class Sim:
         return jax.vmap(one_sub, in_axes=(self.axes, 0, 0, 0, 0, 0, 0, 0))(mx, data, a_c, a_1, a_2, delay_sub, kp, kd)
 
     def physics_term(self, world: World, data, target, kp, kd, a_seq=None, delay_sub=None):
-        """`physics`, then what the step reads from the contacts: the contact termination of each world and the share of
-        the contact pool in use. With the thin call all of it is ONE Warp call (the per-world model fields of `world` are
-        read at its first call only: one Sim, one World)."""
-        if self.cfg.physics == "nabla":  # NablaEngine (ALGO on the terrain): the contact termination from its own contact table
+        """`physics` in the simulator of the run. Also returns whether a contact ends the episode, and the share of the possible contacts in use."""
+        if self.cfg.physics == "nabla":
             data, forces, nacon = self.physics_nabla(world, data, target, kp, kd, a_seq=a_seq, delay_sub=delay_sub)
             return data, (jnp.linalg.norm(forces, axis=-1) > task.CONTACT_FORCE).any(-1), nacon
-        if self.thin is None or self.cfg.delay_max_substeps > 0 or self.cfg.speed_limit:
-            data = self.physics(world, data, target, kp, kd, a_seq=a_seq, delay_sub=delay_sub)
-            return data, self.contact_termination(data), data._impl.nacon[0] / data._impl.contact__dist.shape[0]
-        q, v, w, force, nacon = self.thin.call(data.qpos, data.qvel, data.qacc_warmstart, target, kp, kd, world.body_mass, world.body_inertia,
-                                               world.body_ipos, world.geom_friction)  # fmt: skip
-        data = data.replace(qpos=q, qvel=v, qacc_warmstart=w)
-        return data, (jnp.linalg.norm(force, axis=-1) > task.CONTACT_FORCE).any(-1), nacon[0] / self.thin.naconmax
+        data = self.physics(world, data, target, kp, kd, a_seq=a_seq, delay_sub=delay_sub)
+        return data, self.contact_termination(data), data._impl.nacon[0] / data._impl.contact__dist.shape[0]
 
     def contact_termination(self, data):
         """Net contact force above 1 N on a termination body after the last substep."""

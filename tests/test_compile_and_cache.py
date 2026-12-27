@@ -1,11 +1,4 @@
-"""Unit tests for XSoma v4 compile & caching ports from XOmnia:
-  - cross-node JAX cache key patch
-  - LPT ordering by lowered StableHLO text size
-  - alpha-invariant Merkle StableHLO digest
-  - AOT cache FFI `.so` sha256/mtime invalidation
-  - runtime_defaults compile recipe & safe autotune cache (never kernel_cache_file or force_compilation_parallelism=1)
-  - AWL dual-learner dedup logic
-"""
+"""The stored programs (xsoma/aot_cache.py) and the settings of JAX and XLA in train.py. Needs no GPU."""
 
 from __future__ import annotations
 
@@ -21,91 +14,21 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 
-def _install_fake_jax():
-    """Allow pure-Python unit tests to run even on CPU-only machines without jax installed."""
-    try:
-        import jax  # noqa: F401
-        return
-    except ImportError:
-        pass
-    jax_mod = types.ModuleType("jax")
-    jax_mod.__version__ = "0.7.2"
-    jax_mod.process_count = lambda: 1
-    jax_mod.default_backend = lambda: "cpu"
-    jax_mod.config = types.SimpleNamespace(update=lambda *a, **k: None)
-    jax_mod.numpy = types.ModuleType("jax.numpy")
-    jax_mod.numpy.float32 = "float32"
-    jax_mod.numpy.bfloat16 = "bfloat16"
-    jax_mod.tree = types.SimpleNamespace(flatten=lambda x: ([], "tree"), leaves=lambda x: [])
-    jax_mod.core = types.SimpleNamespace(get_aval=lambda x: types.SimpleNamespace(shape=(), dtype="float32", weak_type=False))
-    jax_src = types.ModuleType("jax._src")
-    ck = types.ModuleType("jax._src.cache_key")
-    calls = []
-
-    def _hash_devices(h, acc):
-        calls.append(("devices", acc))
-        return h
-
-    def _hash_accel_cfg(h, acc, *extra):
-        calls.append(("cfg", acc, extra))
-        return h
-
-    ck._hash_devices = _hash_devices
-    ck._hash_accelerator_config = _hash_accel_cfg
-    ck._calls = calls
-    jax_src.cache_key = ck
-    jax_mod._src = jax_src
-    jaxlib_mod = types.ModuleType("jaxlib")
-    jaxlib_mod.__version__ = "0.7.2"
-    sys.modules.update({
-        "jax": jax_mod,
-        "jax.numpy": jax_mod.numpy,
-        "jax._src": jax_src,
-        "jax._src.cache_key": ck,
-        "jaxlib": jaxlib_mod,
-    })
-
-
-_install_fake_jax()
 from xsoma import aot_cache  # noqa: E402
+from xsoma import train as trainer  # noqa: E402
 import train as launcher  # noqa: E402
 
 
 class TestCompileAndCache(unittest.TestCase):
-    def test_cross_node_cache_patch_and_opt_out(self):
+    def test_share_programs(self):
+        """The PCIe layout is not part of a program's name, except with several processes or XSOMA_CROSS_NODE_CACHE=0."""
         from jax._src import cache_key
 
-        orig = cache_key._hash_accelerator_config
-        calls = []
-
-        def fake_devices(h, acc):
-            calls.append(("dev", acc))
-            return ("dev", acc)
-
-        def fake_cfg(h, acc, *extra):
-            calls.append(("cfg", acc, extra))
-            return ("cfg", acc, extra)
-
-        with mock.patch.object(cache_key, "_hash_devices", fake_devices), \
-             mock.patch.object(cache_key, "_hash_accelerator_config", fake_cfg), \
-             mock.patch.dict(os.environ, {"XSOMA_CROSS_NODE_CACHE": "0"}, clear=False):
-            src = (REPO / "xsoma" / "train.py").read_text()
-            boom_jax = types.SimpleNamespace(process_count=lambda: (_ for _ in ()).throw(AssertionError("must not call jax.process_count()")))
-            ns = {"os": os, "jax": boom_jax}
-            s0 = src.index("def patch_cross_node_jax_cache()")
-            s1 = src.index("\n\ndef set_jax(")
-            exec(src[s0:s1], ns)
-            fn = ns["patch_cross_node_jax_cache"]
-            self.assertFalse(fn())
-            with mock.patch.dict(os.environ, {"XSOMA_CROSS_NODE_CACHE": "1", "SLURM_NTASKS": "2"}):
-                self.assertFalse(fn())
-            with mock.patch.dict(os.environ, {"XSOMA_CROSS_NODE_CACHE": "1", "SLURM_NTASKS": "1"}):
-                self.assertTrue(fn())
-                self.assertTrue(getattr(cache_key._hash_accelerator_config, "_xsoma_patched", False))
-                cache_key._hash_accelerator_config("h", ["g0"], "pcie_node_a")
-                self.assertEqual(calls, [("dev", ["g0"])])
-                self.assertTrue(fn())  # idempotent
-        cache_key._hash_accelerator_config = orig
+        with mock.patch.object(cache_key, "_hash_devices", lambda h, gpus: ("devices", gpus)), mock.patch.object(cache_key, "_hash_accelerator_config", lambda *_: "own"):
+            for env, name in (({"XSOMA_CROSS_NODE_CACHE": "0"}, "own"), ({"SLURM_NTASKS": "2"}, "own"), ({"SLURM_NTASKS": "1"}, ("devices", ["gpu"]))):
+                with mock.patch.dict(os.environ, env):
+                    trainer.share_programs()
+                    self.assertEqual(cache_key._hash_accelerator_config("h", ["gpu"], "pcie"), name)
 
     def test_lpt_sort_lowered_by_hlo_size(self):
         class FakeLow:
@@ -159,43 +82,74 @@ module @m2 {
             dev = types.SimpleNamespace(device_kind="NVIDIA H100 80GB HBM3", client=types.SimpleNamespace(platform_version="12.8"))
             spec = aot_cache.AOTSpec("learn", None, ())
             k1 = c1._tier1_path(c1._metadata(spec, [dev]))[1]
-            # Touch mtime without changing bytes -> invalidated
+            # Touch mtime without changing bytes -> not found
             os.utime(lib, ns=(lib.stat().st_atime_ns, lib.stat().st_mtime_ns + 5_000_000))
             c2 = aot_cache.AOTCache(root / "cache", mode="readwrite", repo_root=root)
             k2 = c2._tier1_path(c2._metadata(spec, [dev]))[1]
             self.assertNotEqual(k1, k2)
-            # Change bytes -> invalidated
+            # Change bytes -> not found
             lib.write_bytes(b"ELF_V2_NEW")
             c3 = aot_cache.AOTCache(root / "cache", mode="readwrite", repo_root=root)
             k3 = c3._tier1_path(c3._metadata(spec, [dev]))[1]
             self.assertNotEqual(k2, k3)
-            # Same file unchanged -> exact hit
+            # Same file unchanged -> found
             c4 = aot_cache.AOTCache(root / "cache", mode="readwrite", repo_root=root)
             self.assertEqual(k3, c4._tier1_path(c4._metadata(spec, [dev]))[1])
 
-    def test_runtime_defaults_compile_recipe_and_safe_cache(self):
+    def test_settings(self):
         with tempfile.TemporaryDirectory() as td:
-            clean = {k: v for k, v in os.environ.items() if not k.startswith(("XSOMA_", "XS_", "XLA_", "JAX_"))}
-            clean["XDG_CACHE_HOME"] = td
-            clean["JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES"] = "all"
-            with mock.patch.dict(os.environ, clean, clear=True), \
-                 mock.patch.object(launcher, "_gpu_info", return_value=((9, 0), "9_0_nvidia_h100_80gb_hbm3")), \
-                 mock.patch.object(launcher, "xla_description", lambda: None):
-                launcher.runtime_defaults()
-                self.assertEqual(os.environ["XSOMA_COMPILE_WORKERS"], "2")
-                xf = os.environ["XLA_FLAGS"]
-                self.assertIn("--xla_gpu_enable_llvm_module_compilation_parallelism=false", xf)
-                self.assertNotIn("xla_gpu_force_compilation_parallelism=1", xf)
-                self.assertNotIn("xla_gpu_kernel_cache_file", xf)
-                self.assertEqual(os.environ["JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES"], "xla_gpu_per_fusion_autotune_cache_dir")
+            clean = {k: v for k, v in os.environ.items() if not k.startswith(("XSOMA_", "XLA_", "JAX_"))}
+            with mock.patch.dict(os.environ, {**clean, "XDG_CACHE_HOME": td, "XLA_FLAGS": "--mine=1"}, clear=True), \
+                 mock.patch.object(launcher.early, "gpu", return_value=((9, 0), "9_0_nvidia_h100_80gb_hbm3")), mock.patch.object(launcher, "gpu_description", lambda: None):
+                launcher.settings("v5")
+                for flag in ("--mine=1", "--xla_gpu_enable_llvm_module_compilation_parallelism=false", "--xla_gpu_command_buffer_scheduling_mode=CONCURRENT", "--xla_disable_hlo_passes=triton-softmax-rewriter"):
+                    self.assertIn(flag, os.environ["XLA_FLAGS"])
                 self.assertIn("autotune_9_0_nvidia_h100_80gb_hbm3", os.environ["XLA_AUTOTUNE_CACHE_DIR"])
-                self.assertIn("aot_v1_9_0_nvidia_h100_80gb_hbm3", os.environ["XSOMA_AOT_CACHE_DIR"])
+                self.assertIn("aot_9_0_nvidia_h100_80gb_hbm3", os.environ["XSOMA_AOT_CACHE_DIR"])
 
-    def test_awl_dedup_learn_source_present(self):
-        src = (REPO / "xsoma" / "multi_gpu.py").read_text()
-        self.assertIn("XSOMA_DEDUP_LEARN", src)
-        self.assertIn("if not dedup_learn:", src)
-        self.assertIn("clone_compiled_executable", src)
+    def test_presets(self):
+        self.assertEqual(launcher.form(["--seed", "3"]), ("v5", ["--seed", "3"]))
+        for name in launcher.FORMS:
+            for args in (["--form", name], [f"--form={name}"]):
+                got, flags = launcher.form([*args, "--seed", "3"])
+                cfg = trainer.parse(flags)
+                self.assertEqual((got, cfg.seed), (name, 3))
+                self.assertEqual(cfg.layout == "1GPU", name in ("v5", "best1", "fullret1", "sim2real1"))
+
+    def test_tier1_embedded_assets(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            meshes = root / "assets" / "meshes"
+            meshes.mkdir(parents=True)
+            xml = root / "assets" / "g1_29dof.xml"
+            mesh = meshes / "pelvis.STL"
+            xml.write_text("<mujoco><worldbody/></mujoco>\n")
+            mesh.write_bytes(b"MESH_V1")
+            (root / "train.py").write_text("x = 1\n")
+            dev = types.SimpleNamespace(device_kind="NVIDIA H100 80GB HBM3", client=types.SimpleNamespace(platform_version="12.8"))
+            spec = aot_cache.AOTSpec("learn", None, ())
+
+            c1 = aot_cache.AOTCache(root / "cache", mode="readwrite", repo_root=root)
+            m1 = c1._metadata(spec, [dev])
+            k1 = c1._tier1_path(m1)[1]
+            self.assertEqual(set(m1["assets"].keys()), {"g1_29dof.xml", "meshes/pelvis.STL"})
+
+            # Unchanged bytes (even with new mtime) -> found
+            os.utime(mesh, ns=(mesh.stat().st_atime_ns, mesh.stat().st_mtime_ns + 5_000_000))
+            c2 = aot_cache.AOTCache(root / "cache", mode="readwrite", repo_root=root)
+            self.assertEqual(k1, c2._tier1_path(c2._metadata(spec, [dev]))[1])
+
+            # Changing XML bytes -> not found
+            xml.write_text("<mujoco><worldbody><body name='b'/></worldbody></mujoco>\n")
+            c3 = aot_cache.AOTCache(root / "cache", mode="readwrite", repo_root=root)
+            k3 = c3._tier1_path(c3._metadata(spec, [dev]))[1]
+            self.assertNotEqual(k1, k3)
+
+            # Changing mesh bytes -> not found
+            mesh.write_bytes(b"MESH_V2")
+            c4 = aot_cache.AOTCache(root / "cache", mode="readwrite", repo_root=root)
+            k4 = c4._tier1_path(c4._metadata(spec, [dev]))[1]
+            self.assertNotEqual(k3, k4)
 
     def test_aot_stat_spec_restore(self):
         xs = types.SimpleNamespace(stat_spec={})

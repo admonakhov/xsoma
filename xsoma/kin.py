@@ -11,10 +11,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import jax.numpy as jnp
-import mujoco
 import numpy as np
 
+from .lazy import Lazy
 from .rot import axis_angle_to_mat, mm3, mv3, quat_to_mat
+
+mujoco = Lazy("mujoco")
 
 
 class Kinematics:
