@@ -50,6 +50,26 @@ python -m xsoma.evaluate runs/walk --scale 1.0
 
 All presets, the evaluation and further options are in [docs/details.md](docs/details.md).
 
+## Export for ROS 2 deployment
+
+With the XSoma Python environment active:
+
+```bash
+pip install onnx pyyaml
+python tools/export_onnx.py runs/walk runs/walk_ros2
+```
+
+The exporter takes the latest numbered checkpoint in `runs/walk/ckpt/`. You can also pass a specific
+`.npz` file. It exports the averaged policy (`avg`) by default. Pass `--which live` to export the live weights.
+Export does not need a GPU.
+
+The output contains `exported/policy.onnx` and `params/deploy.yaml`. Set `policy_dir` in the
+`RLBase` state of `policy_deployment_ros2` to the absolute path of `runs/walk_ros2`.
+The ONNX input `obs` takes the 98 values produced by the ROS observation terms in `deploy.yaml`.
+The graph turns them into the 100 XSoma observations, using a one-second gait period from the YAML
+and holding both feet at the standing phase when the velocity command is near zero.
+The output is the 29 raw actions. The ROS node applies the joint position scale, offset and clip from the YAML.
+
 ## Citation
 
 ```bibtex

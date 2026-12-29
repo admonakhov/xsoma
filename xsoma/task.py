@@ -102,6 +102,7 @@ STAND_PROB = 0.2  # probability that a drawn command is zero in all three compon
 RESAMPLE = int(10.0 / DT)  # commands change every 10 s = 500 steps
 GAIT_FREQ = (0.8, 1.2)  # Hz: 1 / gait_period (a period of 1 s), plus or minus a width of 0.2
 STAND_PHASE = math.pi  # the gait phase of both feet while standing
+STAND_THRESHOLD = 0.01
 
 
 def wrong_speeds(key, n):
@@ -128,7 +129,7 @@ def gait_phase(episode_step, freq, offsets, cmd):
     at pi (standing) when the command is zero."""
     phase_dt = 2 * math.pi * DT * freq
     phi = jnp.fmod(episode_step[:, None] * phase_dt[:, None] + offsets + math.pi, 2 * math.pi) - math.pi
-    stand = (jnp.linalg.norm(cmd[:, :2], axis=-1) < 0.01) & (jnp.abs(cmd[:, 2]) < 0.01)
+    stand = (jnp.linalg.norm(cmd[:, :2], axis=-1) < STAND_THRESHOLD) & (jnp.abs(cmd[:, 2]) < STAND_THRESHOLD)
     return jnp.where(stand[:, None], STAND_PHASE, phi)
 
 
@@ -149,6 +150,7 @@ ACTOR_DIM, CRITIC_DIM = 100, 103
 ACTOR_LAYOUT = (("actions", J), ("base_ang_vel", 3), ("command_ang_vel", 1), ("command_lin_vel", 2), ("cos_phase", 2), ("dof_pos", J),
                 ("dof_vel", J), ("projected_gravity", 3), ("sin_phase", 2))  # fmt: skip
 OBS_CLIP = 100.0
+ANG_VEL_SCALE, DOF_VEL_SCALE = 0.25, 0.05
 
 
 def projected_gravity(R):
@@ -172,8 +174,8 @@ def observations(robot: Robot, a_last, cmd, phase, key=None):
         dq_n, qd_n = dq, qd
     g = projected_gravity(robot.R)
     v_b = jnp.einsum("nji,nj->ni", robot.R, robot.v)
-    common = lambda dq_, qd_: (jnp.cos(phase), dq_, 0.05 * qd_, g, jnp.sin(phase))  # noqa: E731
-    head = (a_last, 0.25 * robot.w)
+    common = lambda dq_, qd_: (jnp.cos(phase), dq_, DOF_VEL_SCALE * qd_, g, jnp.sin(phase))  # noqa: E731
+    head = (a_last, ANG_VEL_SCALE * robot.w)
     cmds = (cmd[:, 2:3], cmd[:, :2])
     actor = jnp.concatenate(head + cmds + common(dq_n, qd_n), -1)
     critic = jnp.concatenate(head + (2.0 * v_b,) + cmds + common(dq, qd), -1)

@@ -160,6 +160,9 @@ def state_error(S_hat, S):
 
 
 # ---------------------------------------------------------------- policy
+PI_RMS_EPS = 1e-6
+
+
 def pi_init(key, obs_dim: int, act_dim: int, hidden=(512, 256, 128)):
     """Policy parameters: orthogonal weights, zero biases, an RMSNorm after the first layer."""
     orth = jax.nn.initializers.orthogonal
@@ -172,7 +175,7 @@ def pi_init(key, obs_dim: int, act_dim: int, hidden=(512, 256, 128)):
 
 def pi_apply(layers, o):
     """The policy's raw action for the actor observation `o`: Holosoma's action, before its 0.25 scale and the default pose."""
-    return mlp_apply(layers, o, jax.nn.elu, eps=1e-6)
+    return mlp_apply(layers, o, jax.nn.elu, eps=PI_RMS_EPS)
 
 
 # ---------------------------------------------------------------- critic
