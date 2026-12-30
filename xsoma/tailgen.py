@@ -189,6 +189,8 @@ class Consts:
 
     def __init__(self, **kw):
         self.__dict__.update(kw)
+        self.min_upright = kw.get("min_upright")
+        self.waist_roll = kw.get("waist_roll")
         J = self.J
         self.NS, self.NY, self.NCX, self.ns, self.nc = 18 + 2 * J, 12 + 2 * J, 9 + 2 * J, len(self.sole_frame), len(self.coll_frame)
         self.nF, self.NC = 13 + self.ns + 3, 2 * self.NY + 3 + (len(LATE) if self.late else 0)
@@ -206,7 +208,7 @@ class Consts:
         self.frame_lane = [lane[key[b]] for b in self.out]
         self.cm_lanes = sorted({self.frame_lane[f] for f in self.coll_frame})  # lanes that hold collider points
         assert self.cm_lanes, "the termination needs collider points"
-        self.nE = 12 + len(self.cm_lanes)
+        self.nE = 12 + len(self.cm_lanes) + (self.min_upright is not None)
         fl = self.frame_lane
         self.lane_out = {("S1", k): (0 if k < 18 else 1) for k in range(self.NS)}
         self.lane_out.update({("FE", k): 0 for k in list(range(13)) + [13 + self.ns + i for i in range(3)]})
@@ -220,6 +222,8 @@ class Consts:
                 self.lane_out.update({("FE", 13 + i): self.L for i in idx[half:]})
                 self.L += 1
         ex = [0, 1, 0, 0, fl[0], fl[1], fl[2], fl[2], fl[3], fl[3], fl[2], fl[3]] + self.cm_lanes
+        if self.min_upright is not None:
+            ex.append(0)
         self.lane_out.update({("EX", e): ln for e, ln in enumerate(ex)})
         # the lanes of the world-model fit, which needs only S1 and FE
         self.wm_lane_out = {("S1", k): (0 if k < 18 else 1) for k in range(self.NS)}
@@ -313,6 +317,12 @@ def stage2(o, K, S1, A, AL, CX, C):
     ang = o.exp(-e_ang / 0.25)
     r_root = (((DT * wt["tracking_lin_vel"]) * lin + (DT * wt["tracking_ang_vel"]) * ang) + (DT * wt["ang_vel_xy"]) * scale * (sq(wb[0]) + sq(wb[1]))
               + (DT * wt["orientation"]) * scale * (sq(R[2][0]) + sq(R[2][1]))) + DT * wt["alive"]  # fmt: skip
+    if K.waist_roll is not None:
+        # Same roll frame and costs as task.torso_roll_parts, independent of the curriculum.
+        j = K.waist_roll
+        side_gravity = R[2][1] * o.cos(q[j]) + R[2][2] * o.sin(q[j])
+        roll_rate = wb[0] + S1[18 + J + j]
+        r_root = r_root - (DT * K.torso_roll_cost) * sq(side_gravity) - (DT * K.torso_roll_rate_cost) * sq(roll_rate)
     if not (isinstance(aid, float) and aid == 0.0):  # --track_dense: a tracking error costs reward also far from the command. Gone at full penalties
         aid = aid * (K.cur_max - scale) / (K.cur_max - K.cur_init)
         r_root = r_root - (aid * DT) * (wt["tracking_lin_vel"] * (o.sqrt(1.0 + e_lin / 0.25) - 1.0) + wt["tracking_ang_vel"] * (o.sqrt(1.0 + e_ang / 0.25) - 1.0))
@@ -332,6 +342,8 @@ def stage2(o, K, S1, A, AL, CX, C):
             if K.frame_lane[f] == ln:
                 cm = clearance[k] if cm is None else vmin(o, cm, clearance[k])
         EX.append(cm)
+    if K.min_upright is not None:
+        EX.append(R[2][2])
     return FE, EX
 
 
@@ -349,13 +361,14 @@ def combine(o, K, EX, CX, C):
         close = close + feet * (soft_c - o.sg(soft_c))
     r = (((EX[0] + EX[1]) + (DT * wt["feet_phase"]) * phase) + (DT * wt["close_feet_xy"]) * scale * close) + (DT * wt["feet_ori"]) * scale * (EX[10] + EX[11])
     cmin = EX[12]
-    for e in EX[13:]:
+    for e in EX[13 : 12 + len(K.cm_lanes)]:
         cmin = vmin(o, cmin, e)
     if K.term_pen > 0.0:
         m = max(K.term_pen_margin, 1e-4)
         r = r - (DT * K.term_pen) * sq(o.sel(o.lt(cmin, m), (m - cmin) / m, 0.0))
-    soft = o.sigm((-cmin) / tau)
-    return r, o.sel(o.lt(cmin, 0.0), 1.0, 0.0) + (soft - o.sg(soft)), soft
+    fall_margin = cmin if K.min_upright is None else EX[-1] - K.min_upright
+    soft = o.sigm((-fall_margin) / tau)
+    return r, o.sel(o.lt(fall_margin, 0.0), 1.0, 0.0) + (soft - o.sg(soft)), soft
 
 
 # ---------------------------------------------------------------- tape -> statements
@@ -735,8 +748,10 @@ def made_up(seed=1, **kw):
 
 
 def selftest():
-    """The kernels of a made-up robot, without and with --late, the start aid and the penalty near the ground."""
-    return all([check(made_up()), check(made_up(late=True, track_dense=1.0, term_pen=2.0))])
+    """Check baseline and shaped rewards, including the torso penalty's gradient."""
+    shaped = made_up(late=True, track_dense=1.0, term_pen=2.0, waist_roll=12,
+                     torso_roll_cost=6.0, torso_roll_rate_cost=0.4)
+    return all([check(made_up()), check(shaped)])
 
 
 def check(K):

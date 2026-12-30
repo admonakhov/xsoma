@@ -49,6 +49,7 @@ def _code():
     """Our files and NablaEngine's, each with a checksum: a node may see the old time of a file that was changed elsewhere."""
     files = [f"{ROOT}/train.py", *sorted(glob(f"{escape(ROOT)}/xsoma/**/*.py", recursive=True)), f"{ROOT}/assets/g1_29dof.xml", f"{ROOT}/native/bin/libxtk.so", f"{ROOT}/native/bin/libxsdev.so"]
     files += [_env["XSOMA_G1_XML"]] if _env.get("XSOMA_G1_XML") else []
+    files += sorted(glob(f"{escape(ROOT)}/assets/r1*.xml"))
     files += sorted(f for f in glob(f"{escape(SITE)}/nablaengine/**/*", recursive=True) if f.endswith((".py", ".h", ".cu", ".cuh", ".inl")))
     with ThreadPoolExecutor(32) as pool:  # they only read, and have ended before anything else starts
         return [*files, *pool.map(_digest, files)]

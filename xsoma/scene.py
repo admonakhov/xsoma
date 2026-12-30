@@ -43,6 +43,12 @@ mujoco = Lazy("mujoco")
 # tools/download_meshes.sh) are only loaded with visual=True.
 G1_XML = os.environ.get("XSOMA_G1_XML") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "g1_29dof.xml")
 
+
+def robot_xml(robot: str) -> str:
+    if robot == "g1":
+        return G1_XML
+    return os.path.join(os.path.dirname(__file__), "..", "assets", f"{robot}.xml")
+
 FLOOR = {"friction": [0.7, 0.005, 0.001], "solimp": [0.99, 0.99, 0.01, 0.5, 2], "solref": [0.001, 1]}  # Holosoma's terrain geom
 # Holosoma's explicit sole-floor pairs; friction is (sliding twice, torsional, rolling twice), as in MuJoCo's <pair>
 PAIR = {"friction": [0.8, 0.8, 0.005, 0.0001, 0.0001], "solref": [0.01, 1], "solimp": [0.9, 0.95, 0.001, 0.5, 2], "condim": 3}

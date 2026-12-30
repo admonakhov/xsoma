@@ -208,7 +208,7 @@ def possible(cfg):
     env = os.environ.get
     stored = env("XSOMA_QUICK_START", "1") != "0" and env("XSOMA_AOT_CACHE", "0") in ("1", "readwrite", "readonly") and bool(env("XSOMA_AOT_CACHE_DIR"))
     layout = cfg.layout == "1GPU" or (cfg.layout == "AWL" and cfg.first_calls == "parc" and cfg.learners > 0)
-    return stored and layout and cfg.physics == "nabla" and cfg.prime == 0
+    return stored and layout and cfg.physics == "nabla" and cfg.terrain == "mix" and cfg.prime == 0
 
 
 def _different(a, b):

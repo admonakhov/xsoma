@@ -1,4 +1,4 @@
-"""Train XSoma on Holosoma's G1 velocity-tracking task.
+"""Train XSoma on a Unitree velocity-tracking task.
 
     python train.py --log_dir runs/walk                # preset v5 on one GPU, about one minute, then all saved policies are evaluated
     python train.py --form v5x4 --log_dir runs/walk4   # the same recipe on four GPUs, about half a minute
@@ -27,6 +27,8 @@ _REAL = " --sim2real 1 --close_feet_st 0.25 --s0_pert_imu 1 --cot_clip 3 --term_
 FORMS = {
     "v5": "",
     "v5x4": "--minutes 0.45 --layout AWL --learners 2 --pi_mean 1 --one_update 1 --first_calls parc",  # two learners with 912 rollouts each
+    "r1": "--robot r1 --physics mjwarp --num_envs 512 --eval_n 512 --minutes 15",
+    "r1_14dof": "--robot r1_14dof --physics mjwarp --num_envs 512 --eval_n 512 --minutes 15",
     # from version 4
     "best1": _ONE + _BEST,
     "best2": _MULTI + " --layout AL --pi_batch 512 --track_dense 0.5" + _BEST,

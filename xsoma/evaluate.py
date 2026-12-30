@@ -19,6 +19,7 @@ import argparse
 import glob
 import json
 import os
+from pathlib import Path
 
 if __name__ == "__main__":  # standalone: JAX allocates on demand, so MuJoCo Warp's own buffers (more contacts when robots fall) fit
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
@@ -56,7 +57,7 @@ def evaluate(sim: Sim, act, key, steps: int = task.MAX_EPISODE + 2):
         return (s1._replace(scale=jnp.ones_like(s1.scale)), sums, ended | end, length, fell, err_v, err_w, alive_steps), None
 
     z = jnp.zeros((N,))
-    init = (s, jnp.zeros((N, len(task.TERMS))), jnp.zeros((N,), bool), z, jnp.zeros((N,), bool), z, z, z)
+    init = (s, jnp.zeros((N, len(sim.reward_names))), jnp.zeros((N,), bool), z, jnp.zeros((N,), bool), z, z, z)
     out, _ = jax.lax.scan(body, init, None, length=steps)
     _, sums, ended, length, fell, err_v, err_w, alive_steps = out
     return sums, length, fell, ended, err_v / jnp.maximum(alive_steps, 1), err_w / jnp.maximum(alive_steps, 1)
@@ -126,10 +127,13 @@ def load_policy(path, which="avg"):
     return [{k.split("/")[2]: jnp.asarray(z[k]) for k in z.files if k.startswith(f"{which}/{i}/")} for i in range(n)]
 
 
-def make_sim(n=2048, scale=0.5, sole_friction=False, preset="fast_sac", terrain="mix"):
+def make_sim(n=2048, scale=0.5, sole_friction=False, preset="fast_sac", terrain="mix", robot="g1",
+             torso_roll_cost=0.0, torso_roll_rate_cost=0.0):
     """The evaluation simulator; the defaults are the setting that Holosoma's MuJoCo Warp baselines train in (terrain scale 0.5,
     sole friction fixed at 0.8)."""
-    return Sim(SimCfg(num_envs=n, terrain=terrain, terrain_scale=scale, preset=preset, sole_friction=sole_friction, random_start=False))
+    return Sim(SimCfg(robot=robot, num_envs=n, terrain=terrain, terrain_scale=scale, preset=preset,
+                      sole_friction=sole_friction, random_start=False, torso_roll_cost=torso_roll_cost,
+                      torso_roll_rate_cost=torso_roll_rate_cost))
 
 
 def run_all(sim: Sim, jobs, seed=1, which="avg", out=None):
@@ -138,6 +142,8 @@ def run_all(sim: Sim, jobs, seed=1, which="avg", out=None):
     progs, key, started = {}, jax.random.PRNGKey(seed), set()
     for path, wall, steps, run in jobs:
         kind, normalize, params = load(path, which)
+        if kind == "xsoma" and (params[0]["w"].shape[0] != sim.robot.actor_dim or params[-1]["b"].size != sim.robot.joints):
+            raise ValueError(f"{path} does not match the {sim.cfg.robot} observation and action dimensions; check --robot")
         if (kind, normalize) not in progs:
             act = act_fn(kind, normalize)
             # the parameters enter as arguments, so every checkpoint of a policy type reuses one compilation
@@ -146,7 +152,7 @@ def run_all(sim: Sim, jobs, seed=1, which="avg", out=None):
         rew = sums.mean(0) / (task.MAX_EPISODE * task.DT)  # the episode sums per second, as Holosoma logs them
         rec = {"ckpt": path, "kind": kind, "wall_s": wall, "steps": steps, "n": sim.N, "scale": sim.cfg.terrain_scale, "sole_friction": sim.cfg.sole_friction,
                "len": float(length.mean()), "success": float(1 - fell.mean()), "ended": float(ended.mean()), "err_v": float(ev.mean()),
-               "err_w": float(ew.mean()), **{f"rew_{k}": float(v) for k, v in zip(task.TERMS, rew)}}  # fmt: skip
+               "err_w": float(ew.mean()), **{f"rew_{k}": float(v) for k, v in zip(sim.reward_names, rew)}}  # fmt: skip
         if run and out:
             with open(os.path.join(run, out + ".jsonl"), "a" if run in started else "w") as f:
                 f.write(json.dumps(rec) + "\n")
@@ -154,19 +160,47 @@ def run_all(sim: Sim, jobs, seed=1, which="avg", out=None):
         yield rec
 
 
+def run_config(path):
+    path = Path(path)
+    folder = path if path.is_dir() else path.parent
+    if folder.name == "ckpt":
+        folder = folder.parent
+    config = folder / "config.json"
+    return json.loads(config.read_text()) if config.is_file() else {}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Deterministic evaluation of XSoma runs, Holosoma runs or single checkpoints.")
     p.add_argument("paths", nargs="+", help="run directories or .npz checkpoints")
-    p.add_argument("--n", type=int, default=2048, help="envs, one episode each")
+    p.add_argument("--n", type=int, help="envs, one episode each (default: 2048 for G1, up to 512 for R1)")
     p.add_argument("--scale", type=float, default=0.5, help="terrain scale")
-    p.add_argument("--sole_friction", type=int, default=0, help="1: the soles' friction is randomized as well")
+    p.add_argument("--sole_friction", type=int, help="1: the soles' friction is randomized as well (R1 default)")
     p.add_argument("--preset", default="fast_sac", help="reward preset (the logged metrics; both presets weigh tracking alike)")
-    p.add_argument("--terrain", default="mix")
+    p.add_argument("--terrain", choices=("mix", "plane"), help="defaults to the terrain saved with the run")
+    p.add_argument("--robot", choices=task.ROBOTS, help="defaults to the robot saved with the run, or g1 for a standalone checkpoint")
+    p.add_argument("--torso_roll_cost", type=float, help="R1 lateral tilt cost, defaults to the saved run value")
+    p.add_argument("--torso_roll_rate_cost", type=float, help="R1 roll rate cost, defaults to the saved run value")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--which", default="avg", help="XSoma checkpoints: avg (the averaged policy) or live")
     p.add_argument("--out", default="", help="records go to <run>/<out>.jsonl (default: eval, with another terrain scale eval_scale<scale>)")
     a = p.parse_args(argv)
-    sim = make_sim(a.n, a.scale, bool(a.sole_friction), a.preset, a.terrain)
+    configs = [run_config(path) for path in a.paths]
+    profiles = {(a.robot or c.get("robot", "g1"), a.terrain or c.get("terrain", "mix")) for c in configs}
+    if len(profiles) != 1:
+        p.error("Evaluate runs with different robots or terrain types in separate commands")
+    robot, terrain = profiles.pop()
+    costs = set()
+    for config in configs:
+        tilt_cost = config.get("torso_roll_cost", 0.0) if a.torso_roll_cost is None else a.torso_roll_cost
+        rate_cost = config.get("torso_roll_rate_cost", 0.0) if a.torso_roll_rate_cost is None else a.torso_roll_rate_cost
+        costs.add((tilt_cost, rate_cost))
+    if len(costs) != 1:
+        p.error("Pass common torso roll costs explicitly to compare runs with different weights")
+    tilt_cost, rate_cost = costs.pop()
+    r1 = robot != "g1"
+    default_n = min(512, *(c.get("num_envs", 512) for c in configs)) if r1 else 2048
+    sole_friction = r1 if a.sole_friction is None else bool(a.sole_friction)
+    sim = make_sim(a.n if a.n is not None else default_n, a.scale, sole_friction, a.preset, terrain, robot, tilt_cost, rate_cost)
     jobs = []
     for path in a.paths:
         if os.path.isdir(path):

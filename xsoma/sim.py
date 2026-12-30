@@ -69,6 +69,9 @@ class SimCfg:
     gain_scale: tuple[float, float] = task.GAIN_SCALE  # ranges of the randomized PD gains (per episode), friction and masses (at the start)
     friction_range: tuple[float, float] = task.FRICTION
     mass_scale: tuple[float, float] = task.MASS_SCALE
+    robot: str = "g1"
+    torso_roll_cost: float = 0.0
+    torso_roll_rate_cost: float = 0.0
 
 
 mujoco = Lazy("mujoco")
@@ -127,7 +130,7 @@ class State(NamedTuple):
     push_at: jax.Array  # (N,) push interval in steps
     scale: jax.Array  # () penalty curriculum scale
     avg_len: jax.Array  # () average episode length of the curriculum
-    ep_sums: jax.Array  # (N, len(task.TERMS)) running episode sums of the weighted reward terms
+    ep_sums: jax.Array  # (N, len(sim.reward_names)) running episode sums of the weighted reward terms
     key: jax.Array  # random key, split anew in every step
     a_prev2: jax.Array | None = None  # optional (N, J) two-step-old action (0 pytree leaves when None)
 
@@ -145,7 +148,7 @@ class Transition(NamedTuple):
     terminated: jax.Array  # (N,) contact on a termination body
     truncated: jax.Array  # (N,) time-out without contact
     diverged: jax.Array  # (N,) physics failure (non-finite or impossible velocities): terminated, not a valid transition
-    parts: jax.Array  # (N, len(task.TERMS)) the reward's weighted terms
+    parts: jax.Array  # (N, len(sim.reward_names)) the reward's weighted terms
     critic_final: jax.Array  # (N, 103) critic observation of the final state (for a value of the state after a time-out)
     clearance: jax.Array  # (N, n) terrain clearance of the termination colliders (imagination's termination geometry)
     stats: dict
@@ -197,6 +200,18 @@ class Sim:
 
     def __init__(self, cfg: SimCfg = SimCfg()):
         self.cfg = c = cfg
+        self.robot = robot = task.robot_cfg(c.robot)
+        if c.robot != "g1" and c.physics != "mjwarp":
+            raise ValueError(f"{c.robot} uses the MuJoCo Warp backend (--physics mjwarp)")
+        if c.speed_limit and robot.vmax is None:
+            raise ValueError(f"Motor speed limits are unavailable for {c.robot}")
+        costs = (c.torso_roll_cost, c.torso_roll_rate_cost)
+        if any(not np.isfinite(cost) or cost < 0 for cost in costs):
+            raise ValueError("Torso roll costs must be finite and non-negative")
+        if any(costs) and robot.torso_roll_joint is None:
+            raise ValueError(f"Torso roll costs are unavailable for {c.robot}")
+        self.waist_roll = robot.dof.index(robot.torso_roll_joint) if any(costs) else None
+        self.reward_names = task.TERMS if self.waist_roll is None else task.TERMS + task.TORSO_TERMS
         self.N = N = c.num_envs
         self.given = None  # (heights, origin) while quick.py traces the start: values of the running program
         self.reward_cfg = {"ppo": task.PPO_REWARD, "fast_sac": task.FAST_SAC_REWARD}[c.preset]
@@ -206,31 +221,33 @@ class Sim:
             self.heights = np.asarray(self.terrain.heights_m, np.float32)
             self.x0, self.hs = self.terrain.x0, self.terrain.cfg.horizontal_scale
         elif c.terrain == "plane":
-            self.terrain, self.heights = None, np.zeros((1, 1), np.float32)
+            self.terrain, self.heights = None, np.zeros((2, 2), np.float32)
+            self.x0, self.hs = 0.0, 1.0
         else:
             raise ValueError(f"terrain must be 'mix' or 'plane', not {c.terrain!r}")
-        self.m = m = scene.build(self.terrain, iterations=c.iterations, ls_iterations=c.ls_iterations, ccd_tolerance=c.ccd_tolerance)
+        self.m = m = scene.build(self.terrain, iterations=c.iterations, ls_iterations=c.ls_iterations,
+                                 ccd_tolerance=c.ccd_tolerance, xml=scene.robot_xml(c.robot), self_collision=c.robot != "g1")
         joints = tuple(m.joint(j).name.removeprefix("robot_").removesuffix("_joint") for j in range(1, m.njnt))
-        assert joints == task.DOF, f"joint order {joints} != task.DOF"
+        assert joints == robot.dof, f"joint order {joints} != {robot.dof}"
         assert [int(m.actuator_trnid[i, 0]) for i in range(m.nu)] == list(range(1, m.njnt)), "one motor per joint, in joint order"
         assert (m.geom_condim[m.geom_contype > 0] == 3).all() and m.npair == 0, "contacts are dynamic and read as pyramidal condim 3"
 
         # termination colliders (the geoms of the termination bodies) and sole colliders (the robot side of the explicit pairs),
         # each reduced to points with a radius (see _points)
-        tb = [m.body(f"robot_{b}").id for b in task.TERMINATION_BODIES]
-        tg = [g for g in range(m.ngeom) if m.geom_bodyid[g] in tb]
-        assert len({int(m.geom_bodyid[g]) for g in tg}) == len(tg), "one collider per termination body"
+        tb = [m.body(f"robot_{b}").id for b in robot.termination_bodies]
+        tg = [g for g in range(m.ngeom) if m.geom_bodyid[g] in tb and m.geom_contype[g] > 0]
         self.collider_geoms = np.asarray(tg)
         self.term_slot = np.full(m.ngeom, -1, np.int32)
         self.term_slot[tg] = np.arange(len(tg))
-        self.sole_geoms = sole_geoms = scene.sole_geoms(m, [f"robot_{b}" for b in task.FEET])
+        self.sole_geoms = sole_geoms = scene.sole_geoms(m, [f"robot_{b}" for b in robot.feet])
         # the bodies whose poses forward kinematics returns: the two foot contact points, the two ankle-roll links (the task's own
         # frames, in this order), then the bodies of the termination colliders
-        frames = [m.body(f"robot_{b}").id for b in task.FOOT_POINTS + task.FEET] + [int(m.geom_bodyid[g]) for g in tg]
+        frames = [m.body(f"robot_{b}").id for b in robot.foot_points + robot.feet]
+        frames.extend(b for b in dict.fromkeys(int(m.geom_bodyid[g]) for g in tg) if b not in frames)
         self.coll_local, self.coll_frame, self.coll_radius = _points(m, tg, frames)
         self.sole_local, self.sole_frame, self.sole_radius = _points(m, sole_geoms, frames)
         self.kin = Kinematics(m, [m.body(b).name for b in frames])
-        self.mass_ids = np.asarray([m.body(f"robot_{b}").id for b in task.MASS_BODIES])
+        self.mass_ids = np.asarray([m.body(f"robot_{b}").id for b in robot.mass_bodies])
         self.torso = m.body("robot_torso_link").id
 
         if c.physics == "nabla":
@@ -377,12 +394,15 @@ class Sim:
         add = jax.random.uniform(k_add, (N,), minval=task.TORSO_ADDED_MASS[0], maxval=task.TORSO_ADDED_MASS[1])
         ratio = (m.body_mass[torso] + add) / m.body_mass[torso]
         mass, inertia = mass.at[:, torso].add(add), inertia.at[:, torso].multiply(ratio[:, None])
-        ipos = ipos.at[:, torso].add(jax.random.uniform(k_com, (N, 3), minval=-task.TORSO_COM, maxval=task.TORSO_COM))
-        lo, hi = c.friction_range
+        com_range = np.asarray(self.robot.torso_com, dtype=np.float32)
+        ipos = ipos.at[:, torso].add(jax.random.uniform(k_com, (N, 3), minval=-com_range, maxval=com_range))
+        feet_only = self.robot.sole_friction_range is not None
+        lo, hi = self.robot.sole_friction_range if feet_only and c.friction_range == task.FRICTION else c.friction_range
         mu = lo + (hi - lo) * (jax.random.randint(k_mu, (N,), 0, task.FRICTION_BUCKETS) + 0.5) / task.FRICTION_BUCKETS
         friction = tile(m.geom_friction)
-        keep = np.isin(np.arange(m.ngeom), self.sole_geoms) & (not c.sole_friction)  # Holosoma's MuJoCo backends: soles stay at 0.8
-        geom_friction = friction.at[:, :, 0].set(jnp.where(keep, friction[:, :, 0], mu[:, None]))
+        soles = np.isin(np.arange(m.ngeom), self.sole_geoms)
+        randomize = (soles & c.sole_friction) if feet_only else (~soles | c.sole_friction)
+        geom_friction = friction.at[:, :, 0].set(jnp.where(randomize, mu[:, None], friction[:, :, 0]))
         heights, origin = self.given or self.place()
         return World(origin, mass, inertia, ipos, geom_friction, heights, self.mx)
 
@@ -398,12 +418,13 @@ class Sim:
         """(N, 72) dynamics context xi of each env: its PD gain scales, link mass scales, torso added mass and CoM offset,
         friction. These differ between envs but cannot be read off a state, so the world model gets them as an extra input."""
         m, w, t = self.m, s.world, self.torso
+        geom = self.sole_geoms[0] if self.robot.sole_friction_range is not None else 0
         return jnp.concatenate((s.kp, s.kd, w.body_mass[:, self.mass_ids] / m.body_mass[self.mass_ids], (w.body_mass[:, t] - m.body_mass[t])[:, None],
-                                w.body_ipos[:, t] - m.body_ipos[t], w.geom_friction[:, 0, :1]), -1)  # fmt: skip
+                                w.body_ipos[:, t] - m.body_ipos[t], w.geom_friction[:, geom, :1]), -1)  # fmt: skip
 
     def init(self, key) -> State:
         """Reset every env, then take one zero-action step, as Holosoma does at start-up (the curriculum updates in both)."""
-        N, J = self.N, task.J
+        N, J = self.N, self.robot.joints
         k_world, k_reset, k_t, key = jax.random.split(key, 4)
         world = self.world(k_world)
         if self.cfg.physics == "nabla":
@@ -414,9 +435,9 @@ class Sim:
         c0 = self.curriculum_cfg
         use_prev2 = self.cfg.track_prev2 or (self.cfg.delay_max_substeps > task.DECIMATION)
         a_prev2 = jnp.zeros((N, J), jnp.float32) if use_prev2 else None
-        s = State(data, world, jnp.zeros((N, task.ACTOR_DIM)), jnp.zeros((N, task.CRITIC_DIM)), jnp.zeros((N, J)), jnp.ones((N, J)),
+        s = State(data, world, jnp.zeros((N, self.robot.actor_dim)), jnp.zeros((N, self.robot.actor_dim + 3)), jnp.zeros((N, J)), jnp.ones((N, J)),
                   jnp.ones((N, J)), zi, jnp.zeros((N, 3)), zf, jnp.zeros((N, 2)), jnp.zeros((N, 2)), zi, jnp.full((N,), task.MAX_EPISODE, jnp.int32), zi, zi,
-                  jnp.asarray(c0.initial, jnp.float32), jnp.zeros((), jnp.float32), jnp.zeros((N, len(task.TERMS))), key, a_prev2)  # fmt: skip
+                  jnp.asarray(c0.initial, jnp.float32), jnp.zeros((), jnp.float32), jnp.zeros((N, len(self.reward_names))), key, a_prev2)  # fmt: skip
         s = self._reset(s, jnp.ones((N,), bool), k_reset, jnp.ones((N,), bool))
         # the penalty curriculum updates once here, as in Holosoma's reset_all, and once more in the step
         scale, avg_len = task.curriculum_step(self.curriculum_cfg, s.scale, s.avg_len, jnp.zeros((N,)), jnp.zeros((N,), bool), N)
@@ -439,7 +460,7 @@ class Sim:
         if dmax <= 0:
             def one(m_, d, tg, kp_, kd_):
                 def substep(_, dd):
-                    return mjx.step(m_, dd.replace(ctrl=task.torques(dd.qpos[7:], dd.qvel[6:], tg, kp_, kd_, speed_limit=slim)))
+                    return mjx.step(m_, dd.replace(ctrl=task.torques(dd.qpos[7:], dd.qvel[6:], tg, kp_, kd_, speed_limit=slim, robot=self.robot)))
 
                 return jax.lax.fori_loop(0, task.DECIMATION, substep, d)
 
@@ -449,7 +470,7 @@ class Sim:
         def one_sub(m_, d, ac, a1, a2, ds, kp_, kd_):
             def substep(sub, dd):
                 tg = jnp.clip(jnp.where(ds <= sub, ac, jnp.where(ds <= sub + task.DECIMATION, a1, a2)), -task.ACTION_CLIP, task.ACTION_CLIP)
-                return mjx.step(m_, dd.replace(ctrl=task.torques(dd.qpos[7:], dd.qvel[6:], tg, kp_, kd_, speed_limit=slim)))
+                return mjx.step(m_, dd.replace(ctrl=task.torques(dd.qpos[7:], dd.qvel[6:], tg, kp_, kd_, speed_limit=slim, robot=self.robot)))
 
             return jax.lax.fori_loop(0, task.DECIMATION, substep, d)
 
@@ -461,7 +482,8 @@ class Sim:
             data, forces, nacon = self.physics_nabla(world, data, target, kp, kd, a_seq=a_seq, delay_sub=delay_sub)
             return data, (jnp.linalg.norm(forces, axis=-1) > task.CONTACT_FORCE).any(-1), nacon
         data = self.physics(world, data, target, kp, kd, a_seq=a_seq, delay_sub=delay_sub)
-        return data, self.contact_termination(data), data._impl.nacon[0] / data._impl.contact__dist.shape[0]
+        contact = self.contact_termination(data) if self.robot.min_upright is None else jnp.zeros((self.N,), dtype=bool)
+        return data, contact, data._impl.nacon[0] / data._impl.contact__dist.shape[0]
 
     def contact_termination(self, data):
         """Net contact force above 1 N on a termination body after the last substep."""
@@ -489,23 +511,30 @@ class Sim:
     def _fresh(self, key, origin):
         """Fresh values for every env, which `_reset` applies where an episode ended (spec 8 and 9): pose, velocities, PD gain
         scales, action delay, command and gait frequency, gait offsets and push interval."""
-        N, J = self.N, task.J
+        N, robot = self.N, self.robot
+        J = robot.joints
         k = jax.random.split(key, 9)
-        q = task.DEFAULT_Q * jax.random.uniform(k[0], (N, J), minval=task.SPAWN_Q[0], maxval=task.SPAWN_Q[1])
-        xy = origin[:, :2] + jax.random.uniform(k[1], (N, 2), minval=-task.SPAWN_XY, maxval=task.SPAWN_XY)
-        quat = jnp.broadcast_to(jnp.asarray([1.0, 0.0, 0.0, 0.0]), (N, 4))
-        qpos = jnp.concatenate((xy, origin[:, 2:3] + task.SPAWN_HEIGHT, quat, q), -1)
-        qvel = jnp.concatenate((jax.random.uniform(k[2], (N, 6), minval=-task.SPAWN_VEL, maxval=task.SPAWN_VEL), jnp.zeros((N, J))), -1)
+        q = robot.default_q * jax.random.uniform(k[0], (N, J), minval=robot.spawn_q_scale[0], maxval=robot.spawn_q_scale[1])
+        xy = origin[:, :2] + jax.random.uniform(k[1], (N, 2), minval=-robot.spawn_xy, maxval=robot.spawn_xy)
+        if robot.spawn_yaw:
+            half_yaw = jax.random.uniform(jax.random.fold_in(k[1], 1), (N,), minval=-0.5 * robot.spawn_yaw, maxval=0.5 * robot.spawn_yaw)
+            zeros = jnp.zeros_like(half_yaw)
+            quat = jnp.stack((jnp.cos(half_yaw), zeros, zeros, jnp.sin(half_yaw)), axis=-1)
+        else:
+            quat = jnp.broadcast_to(jnp.asarray([1.0, 0.0, 0.0, 0.0]), (N, 4))
+        qpos = jnp.concatenate((xy, origin[:, 2:3] + robot.spawn_height, quat, q), -1)
+        qvel = jnp.concatenate((jax.random.uniform(k[2], (N, 6), minval=-robot.spawn_vel, maxval=robot.spawn_vel), jnp.zeros((N, J))), -1)
         kp = jax.random.uniform(k[3], (N, J), minval=self.cfg.gain_scale[0], maxval=self.cfg.gain_scale[1])
         kd = jax.random.uniform(k[4], (N, J), minval=self.cfg.gain_scale[0], maxval=self.cfg.gain_scale[1])
         max_d = self.cfg.delay_max_substeps if self.cfg.delay_max_substeps > 0 else task.MAX_DELAY
         delay = jax.random.randint(k[5], (N,), 0, max_d + 1)
-        cmd, freq = task.sample_commands(k[6], N)
+        cmd, freq = task.sample_commands(k[6], N, robot)
         return qpos, qvel, kp, kd, delay, cmd, freq, task.sample_phase_offsets(k[7], N), self._push_interval(k[8])
 
     def _push_interval(self, key):
         """Steps until each env's next push, drawn from PUSH_INTERVAL (in seconds)."""
-        u = jax.random.uniform(key, (self.N,), minval=task.PUSH_INTERVAL[0], maxval=task.PUSH_INTERVAL[1])
+        lo, hi = self.robot.push_interval
+        u = jax.random.uniform(key, (self.N,), minval=lo, maxval=hi)
         return (u / task.DT).astype(jnp.int32)
 
     def _reset(self, s: State, done, key, fell=None) -> State:
@@ -551,13 +580,17 @@ class Sim:
         rb, foot_h, clearance = v.robot, v.foot_h, v.clearance
         # a physics failure (MuJoCo Warp's heightfield contacts can blow up under violent motion) ends the episode unrewarded
         diverged = ~(jnp.isfinite(s1_qpos).all(-1) & jnp.isfinite(s1_qvel).all(-1)) | (jnp.abs(s1_qvel) > DIVERGED).any(-1)
-        terminated = term_contact | diverged
+        fell = term_contact if self.robot.min_upright is None else (rb.R[:, 2, 2] < self.robot.min_upright)
+        terminated = fell | diverged
         timeout = t > s.t_end
         done = terminated | timeout
-        parts = task.weighted(task.reward_terms(rb, foot_h, a, s.a_last, s.cmd, s.phase), self.reward_cfg, s.scale)
-        parts = jnp.where(diverged[:, None], 0.0, jnp.stack([parts[k] for k in task.TERMS], -1))
+        parts = task.weighted(task.reward_terms(rb, foot_h, a, s.a_last, s.cmd, s.phase, self.robot), self.reward_cfg, s.scale)
+        if self.waist_roll is not None:
+            torso = task.torso_roll_parts(rb, self.waist_roll, self.cfg.torso_roll_cost, self.cfg.torso_roll_rate_cost)
+            parts.update(zip(task.TORSO_TERMS, torso))
+        parts = jnp.where(diverged[:, None], 0.0, jnp.stack([parts[k] for k in self.reward_names], -1))
         reward = parts.sum(-1)
-        _, critic_final = task.observations(rb, a, s.cmd, s.phase)
+        _, critic_final = task.observations(rb, a, s.cmd, s.phase, robot_cfg=self.robot)
         ep_sums = s.ep_sums + parts
         fin = done.astype(jnp.float32)
         # term_geom: how often imagination's geometric termination (a collider below the terrain) agrees with the contact one;
@@ -574,15 +607,15 @@ class Sim:
 
         # gait phase with the current command, then command resampling
         phase = task.gait_phase(s1.t, s1.freq, s1.offset, s1.cmd)
-        resample = s1.t % task.RESAMPLE == 0
-        cmd2, freq2 = task.sample_commands(k_cmd, N)
+        resample = s1.t % self.robot.command_steps == 0
+        cmd2, freq2 = task.sample_commands(k_cmd, N, self.robot)
         cmd, freq = jnp.where(resample[:, None], cmd2, s1.cmd), jnp.where(resample, freq2, s1.freq)
 
         # pushes
         push_t = s1.push_t + 1
         push = push_t == s1.push_at
         qvel = s1.data.qvel
-        vxy = task.PUSH_VEL * jax.random.uniform(k_push, (N, 2), minval=-1.0, maxval=1.0)
+        vxy = self.robot.push_speed * jax.random.uniform(k_push, (N, 2), minval=-1.0, maxval=1.0)
         qvel = qvel.at[:, :2].set(jnp.where(push[:, None], vxy, qvel[:, :2]))
         push_at = jnp.where(push, self._push_interval(k_push_at), s1.push_at)
         data = s1.data.replace(qvel=qvel)
@@ -590,7 +623,7 @@ class Sim:
         qp = data.qpos
         # the robot after resets and pushes, with only the fields that the observations read (no frames)
         view = task.Robot(qp[:, :3], quat_to_mat(qp[:, 3:7]), qvel[:, :3], qvel[:, 3:6], qp[:, 7:], qvel[:, 6:], None, None, None)
-        obs, critic = task.observations(view, s1.a_last, cmd, phase, k_obs)
+        obs, critic = task.observations(view, s1.a_last, cmd, phase, k_obs, self.robot)
         stats.update({"scale": scale, "avg_len": avg_len, "pushes": push.sum().astype(jnp.float32)})
         s2 = s1._replace(data=data, obs=obs, critic=critic, cmd=cmd, freq=freq, phase=phase, push_t=jnp.where(push, 0, push_t), push_at=push_at,
                          key=key)  # fmt: skip

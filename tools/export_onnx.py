@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tempfile
@@ -18,19 +19,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from xsoma import nets, task
 
 
-# Insertion order defines the flat ROS input. The graph assembles ACTOR_LAYOUT from it.
-ROS_OBS = (
-    ("last_action", task.J, 1.0, {}),
-    ("base_ang_vel", 3, task.ANG_VEL_SCALE, {}),
-    ("velocity_commands", 3, 1.0, {"command_name": "base_velocity"}),
-    ("gait_phase", 2, 1.0, {"period": 1.0}),
-    ("joint_pos_rel", task.J, 1.0, {}),
-    ("joint_vel_rel", task.J, task.DOF_VEL_SCALE, {}),
-    ("projected_gravity", 3, 1.0, {}),
-)
+DEPLOY_ROBOTS = ("g1", "r1")
+# R1 HG motor slots in MJCF joint order. The neck and unused slots are excluded.
+R1_MOTORS = (*range(14), *range(15, 20), *range(22, 27))
 
 
-def load_layers(checkpoint: Path, which: str):
+def ros_observations(joints):
+    # Insertion order defines the ROS input. The graph assembles the actor layout from it.
+    return (
+        ("last_action", joints, 1.0, {}),
+        ("base_ang_vel", 3, task.ANG_VEL_SCALE, {}),
+        ("velocity_commands", 3, 1.0, {"command_name": "base_velocity"}),
+        ("gait_phase", 2, 1.0, {"period": 1.0}),
+        ("joint_pos_rel", joints, 1.0, {}),
+        ("joint_vel_rel", joints, task.DOF_VEL_SCALE, {}),
+        ("projected_gravity", 3, 1.0, {}),
+    )
+
+
+def load_layers(checkpoint: Path, which: str, robot=task.G1):
     with np.load(checkpoint, allow_pickle=False) as data:
         layers = {}
         for key in data.files:
@@ -41,7 +48,7 @@ def load_layers(checkpoint: Path, which: str):
     if not layers or sorted(layers) != list(range(len(layers))):
         raise ValueError(f"{checkpoint} does not contain a complete XSoma '{which}' policy")
     result = list(layers[i] for i in range(len(layers)))
-    in_dim = task.ACTOR_DIM
+    in_dim = robot.actor_dim
     for i, layer in enumerate(result):
         weight, bias = layer.get("w"), layer.get("b")
         last = i == len(result) - 1
@@ -53,41 +60,49 @@ def load_layers(checkpoint: Path, which: str):
             raise ValueError(f"Invalid bias or RMSNorm gain in '{which}' layer {i}")
         if not all(np.isfinite(value).all() for value in layer.values()):
             raise ValueError(f"Non-finite parameters in '{which}' layer {i}")
-    if in_dim != task.J:
-        raise ValueError(f"Expected {task.J} output joints, got {in_dim}")
+    if in_dim != robot.joints:
+        raise ValueError(f"Expected {robot.joints} output joints, got {in_dim}")
     return result
 
 
-def deploy_config():
-    # XSoma's task.DOF is already in G1 SDK motor order.
-    pose = task.DEFAULT_Q.tolist()
-    excursion = task.ACTION_SCALE * task.ACTION_CLIP
+def deploy_config(robot_name="g1"):
+    robot = task.robot_cfg(robot_name)
+    motors = list(R1_MOTORS if robot_name == "r1" else range(robot.joints))
+    stiffness, damping = (np.zeros(max(motors) + 1, dtype=np.float32) for _ in range(2))
+    stiffness[motors], damping[motors] = robot.kp, robot.kd
+    pose = robot.default_q.tolist()
+    scale = np.broadcast_to(np.asarray(robot.action_scale, dtype=np.float32), (robot.joints,)).tolist()
+    limits = [[q - s * task.ACTION_CLIP, q + s * task.ACTION_CLIP] for q, s in zip(pose, scale)]
+    cmd_min = np.broadcast_to(robot.command_min, (3,)).tolist()
+    cmd_max = np.broadcast_to(robot.command_max, (3,)).tolist()
+    r1 = {"robot_id": "r1", "effort_limits": robot.effort.tolist()} if robot_name == "r1" else {}
     return {
-        "joint_ids_map": list(range(task.J)),
-        "joint_names": [f"{name}_joint" for name in task.DOF],
+        **r1,
+        "joint_ids_map": motors,
+        "joint_names": [f"{name}_joint" for name in robot.dof],
         "step_dt": task.DT,
-        "stiffness": task.KP.tolist(),
-        "damping": task.KD.tolist(),
+        "stiffness": stiffness.tolist(),
+        "damping": damping.tolist(),
         "default_joint_pos": pose,
         "commands": {"base_velocity": {"ranges": {
-            name: [-task.CMD_RANGE, task.CMD_RANGE] for name in ("lin_vel_x", "lin_vel_y", "ang_vel_z")
+            name: [lo, hi] for name, lo, hi in zip(("lin_vel_x", "lin_vel_y", "ang_vel_z"), cmd_min, cmd_max)
         }}},
         "actions": {"JointPositionAction": {
             # ROS clips the target after applying scale and offset.
-            "clip": [[q - excursion, q + excursion] for q in pose],
+            "clip": limits,
             "joint_names": [".*"],
-            "scale": [task.ACTION_SCALE] * task.J,
+            "scale": scale,
             "offset": pose.copy(),
             "joint_ids": None,
         }},
         "observations": {
             name: {"params": params, "clip": None, "scale": [scale] * width, "history_length": 1}
-            for name, width, scale, params in ROS_OBS
+            for name, width, scale, params in ros_observations(robot.joints)
         },
     }
 
 
-def make_model(layers):
+def make_model(layers, robot=task.G1):
     nodes, initializers = [], []
 
     def constant(value, dtype=np.float32):
@@ -104,7 +119,7 @@ def make_model(layers):
         return op("Gather", source, constant(indices, np.int64), axis=1)
 
     terms, width = {}, 0
-    for name, size, _, _ in ROS_OBS:
+    for name, size, _, _ in ros_observations(robot.joints):
         terms[name] = columns("obs", *range(width, width + size))
         width += size
 
@@ -132,7 +147,7 @@ def make_model(layers):
         "projected_gravity": terms["projected_gravity"],
         "sin_phase": foot_pair(sin, np.sin(phase)),
     }
-    actor_obs = op("Concat", *(actor_terms[name] for name, _ in task.ACTOR_LAYOUT), axis=1)
+    actor_obs = op("Concat", *(actor_terms[name] for name, _ in task.actor_layout(robot.joints)), axis=1)
     hidden = op("Clip", actor_obs, constant(-task.OBS_CLIP), constant(task.OBS_CLIP))
 
     for i, layer in enumerate(layers):
@@ -153,7 +168,7 @@ def make_model(layers):
     graph = helper.make_graph(
         nodes, "XSoma ROS2 policy",
         [helper.make_tensor_value_info("obs", TensorProto.FLOAT, [1, width])],
-        [helper.make_tensor_value_info("actions", TensorProto.FLOAT, [1, task.J])],
+        [helper.make_tensor_value_info("actions", TensorProto.FLOAT, [1, robot.joints])],
         initializer=initializers,
     )
     model = helper.make_model(graph, producer_name="xsoma", ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
@@ -171,7 +186,16 @@ def checkpoint_path(source: Path):
     return max(checkpoints, key=lambda p: int(p.stem))
 
 
-def export_policy(checkpoint: Path, policy_dir: Path, which: str):
+def export_policy(checkpoint: Path, policy_dir: Path, which: str, robot_name=None):
+    run = checkpoint.parent.parent if checkpoint.parent.name == "ckpt" else checkpoint.parent
+    run_config = run / "config.json"
+    trained_robot = json.loads(run_config.read_text()).get("robot") if run_config.is_file() else None
+    if trained_robot and robot_name and trained_robot != robot_name:
+        raise ValueError(f"Checkpoint used {trained_robot}, but --robot is {robot_name}")
+    robot_name = robot_name or trained_robot or "g1"
+    if robot_name not in DEPLOY_ROBOTS:
+        raise ValueError(f"ROS 2 export is available for {', '.join(DEPLOY_ROBOTS)}; got {robot_name}")
+    robot = task.robot_cfg(robot_name)
     model_path = policy_dir / "exported/policy.onnx"
     config_path = policy_dir / "params/deploy.yaml"
     for path in (model_path, config_path, policy_dir / "params/policy.onnx", policy_dir / "params/config.yaml",
@@ -179,8 +203,8 @@ def export_policy(checkpoint: Path, policy_dir: Path, which: str):
         if path.exists() or path.is_symlink():
             raise FileExistsError(f"Use a different output directory; found {path}")
 
-    model = make_model(load_layers(checkpoint, which))
-    config = yaml.safe_dump(deploy_config(), sort_keys=False, default_flow_style=None)
+    model = make_model(load_layers(checkpoint, which, robot), robot)
+    config = yaml.safe_dump(deploy_config(robot_name), sort_keys=False, default_flow_style=None)
     model_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.parent.mkdir(parents=True, exist_ok=True)
     # Stage both files before publishing. Hard links fail if a concurrent export already wrote them.
@@ -203,10 +227,11 @@ def main():
     parser.add_argument("checkpoint", type=Path, help="XSoma .npz file or run directory (latest numbered checkpoint)")
     parser.add_argument("policy_dir", type=Path, help="Output directory used as the RLBase policy_dir")
     parser.add_argument("--which", choices=("avg", "live"), default="avg", help="Policy weights (default: avg)")
+    parser.add_argument("--robot", choices=DEPLOY_ROBOTS, help="defaults to the robot of the training run, or g1 for a standalone checkpoint")
     args = parser.parse_args()
     try:
         checkpoint = checkpoint_path(args.checkpoint)
-        model, config = export_policy(checkpoint, args.policy_dir, args.which)
+        model, config = export_policy(checkpoint, args.policy_dir, args.which, args.robot)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(f"Exported {checkpoint} ({args.which})\n{model}\n{config}")

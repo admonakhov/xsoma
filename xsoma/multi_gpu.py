@@ -677,7 +677,7 @@ class AWL:
                 pst = np.mean(rows, 0) if rows else np.zeros(len(PI_STATS))
                 rows = []
                 ws = [{**r["wm"], **r["pi"]} for r in ring_rows(self.xs, ring_w, ("wm", "pi"))]
-                stats = {**collect_stats([r["collect"] for r in ring_rows(self.xs, ring_a, ("collect",))]),
+                stats = {**collect_stats([r["collect"] for r in ring_rows(self.xs, ring_a, ("collect",))], self.xs.sim.reward_names),
                          **{k: float(np.mean([x[k] for x in ws])) for k in ws[0]}, **{k: float(v) for k, v in zip(PI_STATS, pst)}}  # fmt: skip
                 train_s = time.time() - t0
                 rec = {"it": it, "train_s": train_s, "wall_s": time.time() - self.t_launch, "env_steps": env_steps, "nonfinite": nonfinite, "pi_updates_done": n_learn * self.updates, **stats}
@@ -794,7 +794,7 @@ def train_al(cfg, t_launch):
         done = []
         train_s, it, env_steps = time.time() - t0, int(it), float(env_steps)
         rec = {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "nonfinite": int(cL["nonfinite"]),
-               **collect_stats([r["collect"] for r in rows]), **{k: float(np.mean([x[k] for x in ls])) for k in ls[0]}}  # fmt: skip
+               **collect_stats([r["collect"] for r in rows], xs.sim.reward_names), **{k: float(np.mean([x[k] for x in ls])) for k in ls[0]}}  # fmt: skip
         log.write(json.dumps(rec) + "\n")
         dt = max(train_s - prev_s, 1e-9)
         print(log_line(rec, cfg.log_every / dt, (env_steps - prev_env) / dt), flush=True)

@@ -18,11 +18,10 @@ from . import fast, nets, tailk, task
 from .sim import unflatten
 
 F32 = jnp.float32
-J = task.J
 sg = jax.lax.stop_gradient
-SP, SR, SV, SW, SQ, SQD = 0, 3, 12, 15, 18, 18 + J  # offsets of p, R, v, w, q, qd in the packed state
+SP, SR, SV, SW, SQ = 0, 3, 12, 15, 18  # offsets of p, R, v, w, q in the packed state
 FW, FS = 10, 13  # offsets in the packed features: the angular velocity in the body frame, and the soles (then gravity)
-CC, CCOS, CSIN, CSW, CNQ, CNQD = 0, 3, 5, 7, 9, 9 + J  # offsets in a step's context: command, cos / sin phase, swing height, noise
+CC, CCOS, CSIN, CSW, CNQ = 0, 3, 5, 7, 9  # offsets in a step's context: command, cos / sin phase, swing height, noise
 
 
 def pack_state(S):
@@ -74,9 +73,10 @@ def _act_clip_bwd(k, g):
 act_clip.defvjp(lambda a, k: (a, k), _act_clip_bwd)
 
 
-def critic_features(S, Fe, a_last, cmd, cos_ph, sin_ph):
-    """The critic's input (107): the height and tilt, the velocities, the joints, the last action, the command and the gait phase."""
-    return jnp.concatenate((Fe[:, :FS], S[:, SQ:SQD] - task.DEFAULT_Q, 0.05 * S[:, SQD:], a_last, cmd, cos_ph, sin_ph), -1)
+def critic_features(S, Fe, a_last, cmd, cos_ph, sin_ph, robot=task.G1):
+    """The critic's input: height and tilt, velocities, joints, last action, command and gait phase."""
+    sqd = SQ + robot.joints
+    return jnp.concatenate((Fe[:, :FS], S[:, SQ:sqd] - robot.default_q, task.DOF_VEL_SCALE * S[:, sqd:], a_last, cmd, cos_ph, sin_ph), -1)
 
 
 class View:
@@ -84,7 +84,12 @@ class View:
 
     def __init__(self, xs):
         sim, kin = xs.sim, xs.sim.kin
+        J = sim.robot.joints
+        self.sqd = SQ + J
         self.x0, self.hs = float(sim.x0), float(sim.hs)
+        self.nc, self.ns = len(sim.coll_frame), len(sim.sole_frame)
+        self.nF = FS + self.ns + 3
+        self.sim = None
         depth = {1: 0}
         for b in kin.order:
             assert kin.parent[b] in depth, "every needed body hangs from the pelvis"
@@ -103,7 +108,11 @@ class View:
             else:
                 root[b], path[b] = root[pb], path[pb] + [b]
         hinges = {b: tuple(int(kin.col[x]) for x in path[b] if kin.col[x] >= 0) for b in kin.order}
-        assert max(len(h) for h in hinges.values()) <= 3, "at most three hinges per segment chain"
+        if any(len(h) > 3 for h in hinges.values()):
+            # The R1 wrist adds a fourth hinge to the second segment. Use full
+            # forward kinematics for the rollout's initial state on such robots.
+            self.sim = sim
+            return
         every = sorted(set(hinges.values()))
         chains = [h for h in every if not any(o != h and o[: len(h)] == h for o in every)]
         bodies_a = [b for b in kin.order if depth[b] <= SEG]
@@ -153,7 +162,6 @@ class View:
             point(out[int(f)], sim.coll_local[k])
         for k, f in enumerate(sim.sole_frame):
             point(out[int(f)], sim.sole_local[k])
-        self.nc, self.ns = len(sim.coll_frame), len(sim.sole_frame)
         self.KP = 3 + self.nc + self.ns
         point(out[2]), point(out[3])
         for j in (0, 1):
@@ -165,7 +173,6 @@ class View:
                 W[n * 4 + j, k] += wgt
         self.W = np.asarray(W, np.float32)
         self.coll_radius, self.sole_radius = np.asarray(sim.coll_radius, np.float32), np.asarray(sim.sole_radius, np.float32)
-        self.nF = FS + self.ns + 3
 
     def table(self, heights):
         """The four corner heights of every terrain cell, (nx - 1, ny - 1, 4): h00, h10, h01, h11 of terrain.height."""
@@ -201,10 +208,14 @@ class View:
         """F of the states S = (p, R, v, w, q, qd)."""
         Sp = pack_state(S)
         R = [_cols(Sp, SR + 3 * i, 3) for i in range(3)]
-        p, v, w, q, tab = _cols(Sp, SP, 3), _cols(Sp, SV, 3), _cols(Sp, SW, 3), Sp[:, SQ:SQD], self.table(heights)
+        p, v, w, q, tab = _cols(Sp, SP, 3), _cols(Sp, SV, 3), _cols(Sp, SW, 3), Sp[:, SQ:self.sqd], self.table(heights)
         vb, wb = _rtx(R, v), _rtx(R, w)
         c, s = _yaw_cs(R)
         tilt = [c * R[0][0] + s * R[1][0], c * R[0][1] + s * R[1][1], -s * R[0][0] + c * R[1][0], -s * R[0][1] + c * R[1][1], R[2][0], R[2][1]]
+        if self.sim is not None:
+            v_sim = self.sim.view_state(S, heights)
+            return jnp.concatenate((jnp.stack([v_sim.height] + tilt + vb + wb, -1), v_sim.soles,
+                                    jnp.stack([-R[2][0], -R[2][1], -R[2][2]], -1)), -1)
         O = self.chain(p, R, q)
         KP, nc = self.KP, self.nc
         hh = self.height(tab, O[:, 0, :KP], O[:, 1, :KP])
@@ -225,7 +236,9 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights, critic=None, cr
     critic's value of the last state. taps: see fast.dense. Returns the loss and (statistics, the bf16 inputs of every policy layer at
     every step[, the critic's training data])."""
     c, B, H, vw = xs.cfg, xs.cfg.pi_batch, xs.cfg.horizon, view(xs)
-    assert H <= task.RESAMPLE, "at most one command resample per imagined rollout"
+    robot = xs.sim.robot
+    J, sqd, period = robot.joints, vw.sqd, robot.command_steps
+    assert H <= period, "at most one command resample per imagined rollout"
     use_critic = critic is not None and bool(c.critic)
     cot_k = jnp.float32(c.cot_clip)
     S0 = unflatten(start["s_qpos"], start["s_qvel"])
@@ -234,7 +247,7 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights, critic=None, cr
     def draws(k):  # the random numbers of one step
         k_o, k_c = jax.random.split(k)
         k1, k2 = jax.random.split(k_o)
-        cmd2, freq2 = task.sample_commands(k_c, B)
+        cmd2, freq2 = task.sample_commands(k_c, B, robot)
         return jax.random.uniform(k1, (B, J), minval=-0.01, maxval=0.01), jax.random.uniform(k2, (B, J), minval=-0.1, maxval=0.1), cmd2, freq2
 
     n_q, n_qd, cmd2s, freq2s = jax.vmap(draws)(keys)
@@ -247,7 +260,7 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights, critic=None, cr
         n_g = jax.random.uniform(k_s2, (H, B, 3), minval=-0.05, maxval=0.05) + b_g[None]
     else:
         n_w = n_g = None
-    kstar = (task.RESAMPLE - 1 - t0) % task.RESAMPLE
+    kstar = (period - 1 - t0) % period
     kc, env = jnp.minimum(kstar, H - 1), jnp.arange(B)
     after = jnp.arange(H)[:, None] > kstar[None, :]
     cmds = jnp.where(after[..., None], cmd2s[kc, env][None], start["cmd"][None])
@@ -286,8 +299,8 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights, critic=None, cr
             cx, tp = x
             w_obs = Fe[:, FW : FW + 3]
             g_obs = Fe[:, FS + ns :]
-        obs_raw = jnp.concatenate((a_last, 0.25 * w_obs, cx[:, CC + 2 : CC + 3], cx[:, CC : CC + 2], cx[:, CCOS : CCOS + 2],
-                                   (S[:, SQ:SQD] - task.DEFAULT_Q) + cx[:, CNQ : CNQ + J], 0.05 * (S[:, SQD:] + cx[:, CNQD:]),
+        obs_raw = jnp.concatenate((a_last, task.ANG_VEL_SCALE * w_obs, cx[:, CC + 2 : CC + 3], cx[:, CC : CC + 2], cx[:, CCOS : CCOS + 2],
+                                   (S[:, SQ:sqd] - robot.default_q) + cx[:, CNQ : CNQ + J], task.DOF_VEL_SCALE * (S[:, sqd:] + cx[:, CNQ + J:]),
                                    g_obs, cx[:, CSIN : CSIN + 2]), -1)  # fmt: skip
         obs_in = jnp.clip(obs_raw, -task.OBS_CLIP, task.OBS_CLIP)
         a, ins = fast.mlp_apply(pi_bf, obs_in, "elu", 1e-6, defer=True, taps=tp)
@@ -297,7 +310,7 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights, critic=None, cr
             tgt = jnp.clip(task.delay_blend(delay, a, a_last, a_prev2), -task.ACTION_CLIP, task.ACTION_CLIP)
         else:
             tgt = jnp.clip(jnp.where(delay[:, None] == 0, a, a_last), -task.ACTION_CLIP, task.ACTION_CLIP)
-        x_body = (jnp.concatenate((Fe[:, :FS], S[:, SQ:], Fe[:, FS : FS + ns], (task.DEFAULT_Q + task.ACTION_SCALE * tgt) - S[:, SQ:SQD]), -1) - im_body) * ii_body
+        x_body = (jnp.concatenate((Fe[:, :FS], S[:, SQ:], Fe[:, FS : FS + ns], robot.target_q(tgt) - S[:, SQ:sqd]), -1) - im_body) * ii_body
         x_in = jnp.concatenate((x_body, xi_norm), -1)
         y, _ = fast.mlp_apply(wm_bf, x_in, "silu", 1e-5, frozen=True)
         S1, F1, r, d = tail(S, y, a, a_last, cx, aux)
@@ -306,7 +319,7 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights, critic=None, cr
             r = r + (task.DT * c.w_action_jerk * scale) * jnp.square(a - 2.0 * a_last + a_prev2).sum(-1)
         next_c = (S1, F1, a, a_last) if use_prev2 else (S1, F1, a)
         if use_critic:
-            xc = sg(critic_features(S, Fe, a_last, cx[:, CC : CC + 3], cx[:, CCOS : CCOS + 2], cx[:, CSIN : CSIN + 2]))
+            xc = sg(critic_features(S, Fe, a_last, cx[:, CC : CC + 3], cx[:, CCOS : CCOS + 2], cx[:, CSIN : CSIN + 2], robot))
             return next_c, (r, d, ins, xc, sg(r_task))
         return next_c, (r, d, ins)
 
@@ -326,7 +339,7 @@ def imagine(xs, pi, taps, wm, wm_b, start, keys, scale, heights, critic=None, cr
     G = task.imag_return(r, alive_before, disc, c.pi_term_credit)
     if use_critic:
         S_H, F_H, a_H = final_c[0], final_c[1], final_c[2]
-        X_H = critic_features(S_H, F_H, a_H, cmd_H, cph_H, sph_H)
+        X_H = critic_features(S_H, F_H, a_H, cmd_H, cph_H, sph_H, robot)
         v_boot = nets.critic_value(sg(critic), sg(critic_b), X_H, c.critic_v_min, c.critic_v_max)
         alive_boot = sg(alive[-1]) if c.pi_term_credit == 0 else alive[-1]
         # The where() is always true and changes no value. Without it, XLA fuses other operations, and the rounding differs from the runs of the paper.
@@ -340,19 +353,19 @@ def wm_rollout(xs, wm, wm_b, S, targets, xis, heights, taps):
     """The world model's predictions from the states S = (p, R, v, w, q, qd) for the k targets (B, k, J) and contexts xis (B, k, .): the
     k states as (B, k, ...) per state part, and the bf16 inputs of every layer at every step. taps: see fast.dense."""
     vw = view(xs)
-    tab, ns = vw.table(heights), vw.ns
+    tab, ns, sqd = vw.table(heights), vw.ns, vw.sqd
     in_mean, in_std = wm_b["in_norm"]["mean"], jnp.sqrt(wm_b["in_norm"]["var"] + 1e-2**2)  # nets.rn_apply
     in_inv = 1.0 / in_std
     out_std, out_mean = nets.rn_std(wm_b["out_norm"], 1e-4), wm_b["out_norm"]["mean"]
     tail = tailk.make_wm(xs)  # loads the kernels, which pack_consts needs
     aux = (tab, tailk.pack_consts(tab, 1.0, out_std, out_mean))
     wm_net = [{**l, "w": sg(l["w"]).astype(fast.BF16)} for l in wm["net"]]
-    q_tgt_all = task.DEFAULT_Q + task.ACTION_SCALE * targets
+    q_tgt_all = xs.sim.robot.target_q(targets)
 
     def step(carry, x):
         Sp, Fe = carry
         q_tgt, xi, tp = x
-        x_in = jnp.concatenate((Fe[:, :FS], Sp[:, SQ:], Fe[:, FS : FS + ns], q_tgt - Sp[:, SQ:SQD], xi), -1)
+        x_in = jnp.concatenate((Fe[:, :FS], Sp[:, SQ:], Fe[:, FS : FS + ns], q_tgt - Sp[:, SQ:sqd], xi), -1)
         x_norm = (x_in - in_mean) * in_inv
         y, ins = fast.mlp_apply(wm_net, x_norm, "silu", 1e-5, defer=True, taps=tp)
         S1, F1 = tail(Sp, y, aux)
@@ -361,5 +374,5 @@ def wm_rollout(xs, wm, wm_b, S, targets, xis, heights, taps):
     seq = (jnp.swapaxes(q_tgt_all, 0, 1), jnp.swapaxes(xis, 0, 1), taps)
     _, (Ss, ins) = jax.lax.scan(step, (pack_state(S), vw.features(S, heights)), seq, unroll=True)
     Ss = jnp.swapaxes(Ss, 0, 1)
-    parts = (Ss[..., SP:SR], Ss[..., SR:SV].reshape(Ss.shape[:-1] + (3, 3)), Ss[..., SV:SW], Ss[..., SW:SQ], Ss[..., SQ:SQD], Ss[..., SQD:])
+    parts = (Ss[..., SP:SR], Ss[..., SR:SV].reshape(Ss.shape[:-1] + (3, 3)), Ss[..., SV:SW], Ss[..., SW:SQ], Ss[..., SQ:sqd], Ss[..., sqd:])
     return parts, ins

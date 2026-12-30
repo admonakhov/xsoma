@@ -62,6 +62,13 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## Unitree R1 description
+
+`assets/r1.xml` and `assets/r1_14dof.xml` are derived from `src/assets/robots/unitree_r1/xmls/` in
+[unitree_rl_mjlab](https://github.com/unitreerobotics/unitree_rl_mjlab) at `1425b15`, under [Apache-2.0](licenses/Apache-2.0.txt).
+The derivatives omit visual meshes, add motors for XSoma's torque control and convert the foot sites to fixed frames for
+forward kinematics. The original model inertias, joint limits and primitive collision shapes are retained.
+
 ## XMimic, BlinkMimic, InstantTrack and supermimic_vibed
 
 The world model, policy network, replay buffer, optimizers and rotation utilities (`xsoma/nets.py`, `xsoma/buffer.py`,

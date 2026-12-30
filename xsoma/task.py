@@ -1,8 +1,9 @@
 """Holosoma's G1 29-DoF velocity-tracking task (amazon-far/holosoma 79ba714, presets `g1_29dof` and `g1_29dof_fast_sac`)
 as pure JAX functions of the robot's state, shared by the simulator (`sim.py`) and by imagination in the world model.
 
-Every number below is Holosoma's; "spec N" cites section N of docs/holosoma_task.md, which cites Holosoma's source line by
-line. Joint order is Holosoma's config order, which is also the MJCF's joint order, so `q = qpos[7:]`. The constants of the
+The G1 task follows Holosoma; "spec N" cites section N of docs/holosoma_task.md, which cites Holosoma's source line by
+line. R1 variants replace the robot settings in r1.py and share these task functions. The joints follow the selected MJCF,
+so `q = qpos[7:]`. The constants of the
 task (PD gains, commands, rewards, penalty curriculum, randomization ranges, reset values) sit next to the functions that
 use them.
 
@@ -30,7 +31,9 @@ DOF = ("left_hip_pitch", "left_hip_roll", "left_hip_yaw", "left_knee", "left_ank
        "right_wrist_yaw")  # fmt: skip
 J = len(DOF)
 LEG = np.asarray([-0.312, 0.0, 0.0, 0.669, -0.363, 0.0])
-DEFAULT_Q = np.concatenate([LEG, LEG, np.zeros(3), [0.2, 0.2, 0.0, 0.6, 0.0, 0.0, 0.0], [0.2, -0.2, 0.0, 0.6, 0.0, 0.0, 0.0]]).astype(np.float32)
+ARM = np.asarray([0.2, 0.2, 0.0, 0.6, 0.0, 0.0, 0.0])
+WAIST = np.asarray([0.0, 0.0, 0.0])
+DEFAULT_Q = np.concatenate([LEG, LEG, WAIST, ARM, ARM]).astype(np.float32)
 
 # (kp, kd) of each motor type, from its armature I: kp = I w^2, kd = 2 zeta I w, with w = 2 pi 10 rad/s and zeta = 2 (spec 1.5)
 _HIP_P = (40.179238471, 2.557889765)
@@ -74,17 +77,19 @@ class Robot(NamedTuple):
     feet_R: jax.Array  # (N, 2, 3, 3) rotations of the ankle-roll links
 
 
-def torques(q, qd, a_applied, kp_scale, kd_scale, speed_limit: bool = False):
+def torques(q, qd, a_applied, kp_scale, kd_scale, speed_limit: bool = False, robot=None):
     """PD torques of one 5 ms physics substep (spec 1.5): kp_scale * KP * (target - q) - kd_scale * KD * qd, clipped to
     the effort limits. With ``speed_limit=True``, applies an asymmetric DC motor torque-speed roll-off on motoring torque
     while preserving full regenerative braking torque."""
-    tau = kp_scale * KP * (ACTION_SCALE * a_applied + DEFAULT_Q - q) - kd_scale * KD * qd
+    robot = G1 if robot is None else robot
+    tau = kp_scale * robot.kp * (robot.target_q(a_applied) - q) - kd_scale * robot.kd * qd
+    effort, vmax = robot.effort, robot.vmax
     if speed_limit:
-        vspan = 0.5 * VMAX
-        lim_hi = EFFORT * jnp.clip((VMAX - qd) / vspan, 0.0, 1.0)
-        lim_lo = -EFFORT * jnp.clip((VMAX + qd) / vspan, 0.0, 1.0)
+        vspan = 0.5 * vmax
+        lim_hi = effort * jnp.clip((vmax - qd) / vspan, 0.0, 1.0)
+        lim_lo = -effort * jnp.clip((vmax + qd) / vspan, 0.0, 1.0)
         return jnp.clip(tau, lim_lo, lim_hi)
-    return jnp.clip(tau, -EFFORT, EFFORT)
+    return jnp.clip(tau, -effort, effort)
 
 
 def delay_blend(delay_sub, a, a_last, a_prev2):
@@ -105,16 +110,17 @@ STAND_PHASE = math.pi  # the gait phase of both feet while standing
 STAND_THRESHOLD = 0.01
 
 
-def wrong_speeds(key, n):
+def wrong_speeds(key, n, nj=J):
     """(n, 6 + J) changes of the root's and the joints' speeds, uniform within WRONG_SPEEDS."""
-    return jax.random.uniform(key, (n, 6 + J), minval=-1.0, maxval=1.0) * jnp.repeat(jnp.asarray(WRONG_SPEEDS), np.array([3, 3, J]), total_repeat_length=6 + J)
+    return jax.random.uniform(key, (n, 6 + nj), minval=-1.0, maxval=1.0) * jnp.repeat(jnp.asarray(WRONG_SPEEDS), np.array([3, 3, nj]), total_repeat_length=6 + nj)
 
 
-def sample_commands(key, n):
+def sample_commands(key, n, robot=None):
     """Draw n commands [vx, vy, wz] and gait frequencies; every resample redraws both (spec 5)."""
     kc, ks, kf = jax.random.split(key, 3)
-    cmd = jax.random.uniform(kc, (n, 3), minval=-CMD_RANGE, maxval=CMD_RANGE)
-    cmd = jnp.where(jax.random.uniform(ks, (n, 1)) <= STAND_PROB, 0.0, cmd)
+    robot = G1 if robot is None else robot
+    cmd = jax.random.uniform(kc, (n, 3), minval=robot.command_min, maxval=robot.command_max)
+    cmd = jnp.where(jax.random.uniform(ks, (n, 1)) <= robot.stand_prob, 0.0, cmd)
     return cmd, jax.random.uniform(kf, (n,), minval=GAIT_FREQ[0], maxval=GAIT_FREQ[1])
 
 
@@ -147,8 +153,12 @@ def swing_height(phi, height: float = 0.09):
 GRAVITY = np.asarray([0.0, 0.0, -1.0], np.float32)
 ACTOR_DIM, CRITIC_DIM = 100, 103
 # the terms of the actor observation in order, with their sizes (Holosoma sorts its observation terms alphabetically)
-ACTOR_LAYOUT = (("actions", J), ("base_ang_vel", 3), ("command_ang_vel", 1), ("command_lin_vel", 2), ("cos_phase", 2), ("dof_pos", J),
-                ("dof_vel", J), ("projected_gravity", 3), ("sin_phase", 2))  # fmt: skip
+def actor_layout(nj):
+    return (("actions", nj), ("base_ang_vel", 3), ("command_ang_vel", 1), ("command_lin_vel", 2), ("cos_phase", 2),
+            ("dof_pos", nj), ("dof_vel", nj), ("projected_gravity", 3), ("sin_phase", 2))
+
+
+ACTOR_LAYOUT = actor_layout(J)
 OBS_CLIP = 100.0
 ANG_VEL_SCALE, DOF_VEL_SCALE = 0.25, 0.05
 
@@ -158,13 +168,13 @@ def projected_gravity(R):
     return jnp.einsum("...ji,j->...i", R, GRAVITY)
 
 
-def observations(robot: Robot, a_last, cmd, phase, key=None):
+def observations(robot: Robot, a_last, cmd, phase, key=None, robot_cfg=None):
     """(actor, critic) observations. Terms in alphabetical order; uniform noise (actor only, raw units) before scaling.
 
     actor: actions, base_ang_vel x0.25, command_ang_vel, command_lin_vel, cos_phase, dof_pos (+-0.01), dof_vel x0.05 (+-0.1),
     projected_gravity, sin_phase; critic: the same without noise plus base_lin_vel x2.0 after base_ang_vel.
     """
-    dq = robot.q - DEFAULT_Q
+    dq = robot.q - (G1 if robot_cfg is None else robot_cfg).default_q
     qd = robot.qd
     if key is not None:
         k1, k2 = jax.random.split(key)
@@ -209,9 +219,10 @@ PPO_REWARD = RewardCfg()
 FAST_SAC_REWARD = RewardCfg(alive=10.0)  # the presets differ only in the alive weight
 
 
-def reward_terms(robot: Robot, foot_heights, a, a_prev, cmd, phase):
+def reward_terms(robot: Robot, foot_heights, a, a_prev, cmd, phase, robot_cfg=None):
     """Unweighted terms of one step. foot_heights (N, 2): foot contact points over the terrain; phase / cmd: the ones the
     policy observed when it chose `a` (spec 6, timing)."""
+    cfg = G1 if robot_cfg is None else robot_cfg
     v_b = jnp.einsum("nji,nj->ni", robot.R, robot.v)  # velocity in the pelvis frame
     g = projected_gravity(robot.R)
     yaw = jnp.arctan2(robot.R[:, 1, 0], robot.R[:, 0, 0])
@@ -227,7 +238,7 @@ def reward_terms(robot: Robot, foot_heights, a, a_prev, cmd, phase):
         "orientation": jnp.sum(jnp.square(g[:, :2]), -1),
         "action_rate": jnp.sum(jnp.square(a_prev - a), -1),
         "feet_phase": jnp.exp(-err_h / 0.008),
-        "pose": jnp.sum(POSE_W * jnp.square(robot.q - DEFAULT_Q), -1),
+        "pose": jnp.sum(cfg.pose_weights * jnp.square(robot.q - cfg.default_q), -1),
         "close_feet_xy": (lateral < 0.15).astype(jnp.float32),
         "feet_ori": jnp.sum(jnp.linalg.norm(g_feet[..., :2], axis=-1), -1),
         "alive": jnp.ones(robot.q.shape[0]),
@@ -235,6 +246,17 @@ def reward_terms(robot: Robot, foot_heights, a, a_prev, cmd, phase):
 
 
 TERMS = tuple(f.name for f in dataclasses.fields(RewardCfg))  # the reward terms, in the order of every per-term array
+TORSO_TERMS = ("torso_roll", "torso_roll_rate")
+
+
+def torso_roll_parts(robot: Robot, waist_roll: int, tilt_cost: float, rate_cost: float):
+    """Weighted R1 torso roll penalties for one policy step, before the torso's yaw joint."""
+    q, qd = robot.q[..., waist_roll], robot.qd[..., waist_roll]
+    # R1's waist roll is an X hinge directly below the pelvis. Express gravity
+    # in that intermediate frame and add the hinge rate to the pelvis X rate.
+    side_gravity = robot.R[..., 2, 1] * jnp.cos(q) + robot.R[..., 2, 2] * jnp.sin(q)
+    roll_rate = robot.w[..., 0] + qd
+    return -DT * tilt_cost * jnp.square(side_gravity), -DT * rate_cost * jnp.square(roll_rate)
 
 
 def weighted(terms, cfg: RewardCfg, penalty_scale):
@@ -309,3 +331,61 @@ SPAWN_HEIGHT = 0.8  # pelvis height above the tile origin (the terrain at the sp
 SPAWN_XY = 1.0  # U[-1, 1] m offset from the tile origin
 SPAWN_VEL = 0.5  # all six root velocities U[-0.5, 0.5] (world frame)
 SPAWN_Q = (0.5, 1.5)  # q = q0 * U, joints with q0 = 0 start at 0; qd = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class RobotCfg:
+    """Robot geometry and control parameters shared by simulation and imagination."""
+
+    dof: tuple[str, ...]
+    default_q: np.ndarray
+    kp: np.ndarray
+    kd: np.ndarray
+    effort: np.ndarray
+    vmax: np.ndarray | None
+    action_scale: float | np.ndarray
+    pose_weights: np.ndarray
+    feet: tuple[str, str]
+    foot_points: tuple[str, str]
+    termination_bodies: tuple[str, ...]
+    mass_bodies: tuple[str, ...]
+    spawn_height: float = SPAWN_HEIGHT
+    spawn_xy: float = SPAWN_XY
+    spawn_yaw: float = 0.0
+    spawn_vel: float = SPAWN_VEL
+    spawn_q_scale: tuple[float, float] = SPAWN_Q
+    torso_com: float | tuple[float, float, float] = TORSO_COM
+    stand_prob: float = STAND_PROB
+    command_min: float | np.ndarray = -CMD_RANGE
+    command_max: float | np.ndarray = CMD_RANGE
+    command_steps: int = RESAMPLE
+    min_upright: float | None = None  # below this pelvis up-vector z, terminate by tilt instead of contact
+    sole_friction_range: tuple[float, float] | None = None
+    push_interval: tuple[float, float] = PUSH_INTERVAL
+    push_speed: float = PUSH_VEL
+    torso_roll_joint: str | None = None  # optional X hinge directly below the pelvis
+
+    @property
+    def joints(self):
+        return len(self.dof)
+
+    @property
+    def actor_dim(self):
+        return sum(width for _, width in actor_layout(self.joints))
+
+    def target_q(self, action):
+        return self.default_q + self.action_scale * action
+
+
+G1 = RobotCfg(DOF, DEFAULT_Q, KP, KD, EFFORT, VMAX, ACTION_SCALE, POSE_W, FEET, FOOT_POINTS, TERMINATION_BODIES, MASS_BODIES)
+ROBOTS = ("g1", "r1", "r1_14dof")
+
+
+def robot_cfg(name):
+    if name == "g1":
+        return G1
+    if name in ROBOTS:
+        from .r1 import ROBOT_CFGS
+
+        return ROBOT_CFGS[name]
+    raise ValueError(f"Unknown robot {name!r}. Choose from {', '.join(ROBOTS)}.")

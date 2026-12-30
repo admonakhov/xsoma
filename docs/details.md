@@ -14,6 +14,7 @@ Linux with `g++` and `curl`, an NVIDIA GPU with driver 580 or newer, and 17 GB o
 |---|---:|---|
 | `v5` | 1 | Used for the results on one GPU. 58 seconds, final return 301.3 |
 | `v5x4` | 4 | Used for the results on four GPUs, with twice as many imagined rollouts per policy update. 31 seconds, final return 301.2 and 0.21 % falls |
+| `r1`, `r1_14dof` | 1 | Unitree R1 velocity tracking in MuJoCo Warp, with 24 or 14 actuated joints. Add `--terrain plane` for flat ground. |
 | `best1`, `best2`, `best3`, `best4` | 1 to 4 | From version 4, with older settings. The legs of these policies cross, so do not use them on a robot |
 | `best4r` | 4 | From version 4: like `best4`, but without the 20 iterations that `best4` runs before the training to warm up the GPUs |
 | `fullret1`, `fullret4` | 1, 4 | From version 4: the feet stay apart, but the policy passes the test later |

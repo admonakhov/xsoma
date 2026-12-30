@@ -50,6 +50,28 @@ python -m xsoma.evaluate runs/walk --scale 1.0
 
 All presets, the evaluation and further options are in [docs/details.md](docs/details.md).
 
+## Unitree R1
+
+XSoma also supports velocity tracking for the 24-joint R1 and the 14-joint R1 with locked arms. With the Python environment above active:
+
+```bash
+bash run_best.sh r1 runs/r1_walk 0 15
+bash run_best.sh r1_14dof runs/r1_14dof_flat 0 15 --terrain plane
+```
+
+Both presets use MuJoCo Warp for training and evaluation. They start with 512 parallel environments (adjust with `--num_envs`), and default to XSoma's mixed terrain. R1 training does not require `tools/fast_env.sh`. Each run records the robot and terrain in `config.json`, which `python -m xsoma.evaluate <run>` reads automatically. For a checkpoint copied out of its run directory, pass `--robot r1` or `--robot r1_14dof` and `--terrain plane` if applicable.
+
+[The R1 configuration](xsoma/r1.py) uses the poses, PD gains, per-joint action scales, foot collision geometry, and 70° fall criterion from `unitree_rl_mjlab`. It uses XSoma's gait observations, mixed terrain, reward and world-model training. This means the observations and rewards differ from those of mjlab's PPO task. The [R1 MJCF files](assets) include the geometry needed for training.
+
+To discourage sideways torso rocking in both standing and walking, start a new R1 run with:
+
+```bash
+bash run_best.sh r1 runs/r1_torso_stable 0 15 \
+  --torso_roll_cost 6.0 --torso_roll_rate_cost 0.4
+```
+
+These optional costs penalize squared lateral tilt and roll rate of the torso, including the motion of the waist-roll joint. They work with both R1 variants and appear as `rew_torso_roll` and `rew_torso_roll_rate` in the training and evaluation logs. Evaluation uses the saved weights unless explicitly overridden.
+
 ## Export for ROS 2 deployment
 
 With the XSoma Python environment active:
@@ -69,6 +91,10 @@ The ONNX input `obs` takes the 98 values produced by the ROS observation terms i
 The graph turns them into the 100 XSoma observations, using a one-second gait period from the YAML
 and holding both feet at the standing phase when the velocity command is near zero.
 The output is the 29 raw actions. The ROS node applies the joint position scale, offset and clip from the YAML.
+
+For the 24-joint R1 deploy, use `python tools/export_onnx.py runs/r1_walk runs/r1_walk_ros2 --robot r1`.
+The R1 bundle has an 83-value ROS input and 24 actions, and records the sparse R1 motor IDs and effort limits.
+Pass the output directory as `velocity_policy_dir` to `policy_deployment_ros2-r1`.
 
 ## Citation
 

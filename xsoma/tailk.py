@@ -57,15 +57,18 @@ def register_kernel(name: str, handler_addr: int) -> None:
 def consts_of(xs) -> tailgen.Consts:
     """The constants of the tail as plain Python numbers."""
     sim, kin, cfg = xs.sim, xs.sim.kin, xs.cfg0  # cfg0: the settings as plain numbers, also while --late replaces some of them in cfg
+    robot = sim.robot
     f = lambda a: [float(x) for x in np.asarray(a).reshape(-1)]  # noqa: E731
     order = [int(b) for b in kin.order]
     return tailgen.Consts(
-        J=task.J, DT=float(task.DT), DRIFT_W=float(nets.DRIFT_W), x0=float(sim.x0), hs=float(sim.hs), order=order,
+        J=robot.joints, DT=float(task.DT), DRIFT_W=float(nets.DRIFT_W), x0=float(sim.x0), hs=float(sim.hs), order=order,
         parent={b: int(kin.parent[b]) for b in order}, pos={b: f(kin.pos[b]) for b in order}, rot={b: [f(kin.rot[b][i]) for i in range(3)] for b in order},
         axis={b: (f(kin.axis[b]) if kin.col[b] >= 0 else None) for b in order}, col={b: int(kin.col[b]) for b in order}, out=[int(b) for b in kin.out],
         coll_frame=[int(x) for x in sim.coll_frame], coll_local=[f(x) for x in sim.coll_local], coll_radius=f(sim.coll_radius),
         sole_frame=[int(x) for x in sim.sole_frame], sole_local=[f(x) for x in sim.sole_local], sole_radius=f(sim.sole_radius),
-        rcfg={k: float(v) for k, v in dataclasses.asdict(sim.reward_cfg).items()}, default_q=f(task.DEFAULT_Q), pose_w=f(task.POSE_W),
+        rcfg={k: float(v) for k, v in dataclasses.asdict(sim.reward_cfg).items()}, default_q=f(robot.default_q), pose_w=f(robot.pose_weights),
+        min_upright=robot.min_upright,
+        waist_roll=sim.waist_roll, torso_roll_cost=sim.cfg.torso_roll_cost, torso_roll_rate_cost=sim.cfg.torso_roll_rate_cost,
         cur_init=float(sim.curriculum_cfg.initial), cur_max=float(sim.curriculum_cfg.max), late=bool(cfg.late),
         **{k: float(getattr(cfg, k)) for k in ("term_tau", "track_dense", "close_feet_st", "close_feet_bw", "close_feet_st_start", "term_pen", "term_pen_margin")})  # fmt: skip
 
@@ -84,7 +87,7 @@ def _load(xs):
         if jax.default_backend() != "gpu":  # also initializes the backends, so the CUDA plugin is loaded
             raise RuntimeError("backend " + jax.default_backend())
         assert tuple(task.PENALTIES) == ("ang_vel_xy", "orientation", "action_rate", "pose", "close_feet_xy", "feet_ori"), "tailgen's penalty terms"
-        assert xs.sim.terrain is not None, "the kernels need the terrain table"
+        assert min(xs.sim.heights.shape) >= 2, "the kernels need at least one terrain cell"
         K = consts_of(xs)
         text, sizes = tailgen.c_text(K)
         lib = ctypes.CDLL(path)

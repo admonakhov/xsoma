@@ -45,9 +45,13 @@ class Config:
     """Every training option. Each one is also a command-line flag of the same name. The defaults are the preset v5."""
 
     # the task and the simulator (sim.SimCfg)
+    robot: str = "g1"
     num_envs: int = 2048
+    terrain: str = "mix"
     terrain_scale: float = 0.5  # Holosoma's terrain scale factor. Its own runs in MuJoCo Warp also use 0.5
     preset: str = "fast_sac"  # Holosoma's rewards and penalty curriculum: fast_sac (g1_29dof_fast_sac) | ppo (g1_29dof)
+    torso_roll_cost: float = 0.0  # R1: weight on squared lateral tilt of the torso
+    torso_roll_rate_cost: float = 0.0  # R1: weight on squared angular rate about the torso roll axis
     sole_friction: int = 1  # 1: the friction of the soles is randomized too (Holosoma's MuJoCo backends keep it at 0.8)
     random_start: int = 1  # 1: the first episodes start at a random step, so they don't all end at the same time
     stagger: int = 1  # 1: the episode after a fall has a random length, so later episodes don't all end at the same time either
@@ -256,11 +260,6 @@ def ring_rows(xs, ring, names=("collect", "wm", "pi")):
     return out
 
 
-def target_q(a):
-    """The PD targets of the joints for the actions a: the default pose plus 0.25 a, as in Holosoma."""
-    return task.DEFAULT_Q + task.ACTION_SCALE * a
-
-
 def late_ends(c):
     """{setting: its last value} of --late."""
     ends = {k: float(v) for k, v in (x.split(":") for x in c.late.split(",") if x)}
@@ -306,12 +305,13 @@ class XSoma:
         self.cfg = self.cfg0 = c = cfg  # while a program with --late is traced, some options in cfg are numbers of the program. Those in cfg0 are always constants
         set_jax(c.jax_cache)
         more = dict(gain_scale=(0.85, 1.15), friction_range=(0.4, 1.25), mass_scale=(0.88, 1.15)) if c.sim2real else {}
-        self.sim = Sim(SimCfg(num_envs=c.num_envs, terrain_scale=c.terrain_scale, preset=c.preset, sole_friction=bool(c.sole_friction),
+        self.sim = Sim(SimCfg(robot=c.robot, num_envs=c.num_envs, terrain=c.terrain, terrain_scale=c.terrain_scale, preset=c.preset, sole_friction=bool(c.sole_friction),
+                              torso_roll_cost=c.torso_roll_cost, torso_roll_rate_cost=c.torso_roll_rate_cost,
                               random_start=bool(c.random_start), stagger=bool(c.stagger), push_stagger=c.push_stagger, seed=42 + c.seed,
                               njmax=c.njmax, nconmax=c.nconmax, physics=c.physics, nabla_cap_points=c.nabla_cap_points,
                               delay_max_substeps=c.delay_max_substeps, speed_limit=c.speed_limit,
                               track_prev2=(c.delay_max_substeps > task.DECIMATION) or (c.w_action_jerk != 0.0), **more))  # fmt: skip
-        self.J = J = task.J
+        self.J = J = self.sim.robot.joints
         self.sym = None  # the mirror maps (sym.py)
         self.stat_spec = {}  # the tree and the shapes of the statistics of each part of an iteration, noted while it is traced
         self.n_soles = len(self.sim.sole_radius)  # number of points on the soles
@@ -327,7 +327,7 @@ class XSoma:
         rec_t = rb.flatten({**rec_t, "ok": jax.ShapeDtypeStruct((c.num_envs,), jnp.float32)})
         self.xi_dim = rec_t["xi"].shape[-1]
         self.wm_in = (13 + 2 * J) + self.n_soles + J + self.xi_dim  # state without position and heading, heights of the soles, PD errors, dynamics context
-        pi = nets.pi_init(ks[1], task.ACTOR_DIM, J, hidden=widths(c.pi_hidden))
+        pi = nets.pi_init(ks[1], self.sim.robot.actor_dim, J, hidden=widths(c.pi_hidden))
         if self.sym is None:
             self.sym = sym.build(self)
             sym.check(self, self.sym)
@@ -385,7 +385,7 @@ class XSoma:
         v0 = self.sim.view_state(S0, heights)
         wb, ok = carry["wm_b"], rec["ok"] > 0
         upd = lambda st, x: nets.rn_update(st, x, weights=ok)  # noqa: E731
-        wm_b = {"in_norm": upd(wb["in_norm"], nets.wm_inputs(S0, v0.height, v0.soles, target_q(rec["target"]), rec["xi"])),
+        wm_b = {"in_norm": upd(wb["in_norm"], nets.wm_inputs(S0, v0.height, v0.soles, self.sim.robot.target_q(rec["target"]), rec["xi"])),
                 "out_norm": upd(wb["out_norm"], nets.wm_targets(S0, S1, task.DT)), "inc_norm": upd(wb["inc_norm"], nets.increments(S0, S1))}  # fmt: skip
         wm_b = {"in_norm": sym.rn(wm_b["in_norm"], self.sym["wm_in"]), "out_norm": sym.rn(wm_b["out_norm"], self.sym["wm_out"]),
                 "inc_norm": sym.rn(wm_b["inc_norm"], self.sym["wm_out"])}  # fmt: skip
@@ -528,8 +528,8 @@ class XSoma:
         if c.start_push > 0.0:
             k_w, k_v = jax.random.split(jax.random.fold_in(k_s, 51))
             on = jax.random.uniform(k_w, (B, 1)) < (jnp.where(it >= c.start_push_at, c.start_push, 0.0) if c.start_push_at else c.start_push)
-            start["s_qvel"] = start["s_qvel"] + on * c.start_push_size * task.wrong_speeds(k_v, B)
-        cmd, freq = task.sample_commands(k_c, B)
+            start["s_qvel"] = start["s_qvel"] + on * c.start_push_size * task.wrong_speeds(k_v, B, self.J)
+        cmd, freq = task.sample_commands(k_c, B, self.sim.robot)
         fresh = jax.random.uniform(k_u, (B,)) < c.cmd_fresh
         start["cmd"] = jnp.where(fresh[:, None], cmd, start["cmd"])
         start["freq"] = jnp.where(fresh, freq, start["freq"])
@@ -774,15 +774,25 @@ def check_layout(cfg):
 
 def parse(argv=None) -> Config:
     """The options from the command line: `--name value` for every field of Config."""
-    p = argparse.ArgumentParser(description="Train XSoma on Holosoma's G1 velocity-tracking task.", allow_abbrev=False)
+    p = argparse.ArgumentParser(description="Train XSoma on a Unitree velocity-tracking task.", allow_abbrev=False)
+    choices = {"robot": task.ROBOTS, "terrain": ("mix", "plane"), "physics": ("nabla", "mjwarp")}
     for f in dataclasses.fields(Config):
-        p.add_argument(f"--{f.name}", type=type(f.default), default=f.default)
+        p.add_argument(f"--{f.name}", type=type(f.default), default=f.default, choices=choices.get(f.name))
     ns = p.parse_args(argv)
+    given = {a.partition("=")[0] for a in (sys.argv[1:] if argv is None else argv)}
+    if ns.robot != "g1":
+        if "--physics" not in given:
+            ns.physics = "mjwarp"
+        if "--eval_sole_friction" not in given:
+            ns.eval_sole_friction = 1
+        if ns.physics != "mjwarp":
+            p.error(f"{ns.robot} requires --physics mjwarp")
     if ns.sim2real:
-        given = {a.partition("=")[0] for a in (sys.argv[1:] if argv is None else argv)}
         for k, v in (("terrain_scale", 1.0), ("eval_scale", 1.0), ("delay_max_substeps", 6), ("speed_limit", 1), ("w_action_jerk", -0.05)):
             if f"--{k}" not in given:
                 setattr(ns, k, v)
+    if ns.robot != "g1" and ns.speed_limit:
+        p.error(f"Motor speed limits are unavailable for {ns.robot}; use --speed_limit 0")
     cfg = Config(**vars(ns))
     assert 0.0 <= cfg.start_push <= 1.0 and cfg.start_push_size >= 0.0, "--start_push is a share"
     assert cfg.late or all(getattr(cfg, f.name) == 1.0 for f in dataclasses.fields(Config) if f.name.startswith("rw_")), "the factors --rw_* need --late"
@@ -814,12 +824,12 @@ def log_line(rec, rate, speed):
             + (f" | diverged {rec['diverged']:.0f}" if rec["diverged"] else ""))  # fmt: skip
 
 
-def collect_stats(cs):
+def collect_stats(cs, reward_names=task.TERMS):
     """The statistics of the collection (one dict per iteration) for the log: per finished episode or as means."""
     n_done = max(sum(float(x["done"]) for x in cs), 1.0)
     rew = np.sum([x["rew_sums"] for x in cs], 0) / n_done
     return {"ep_len": sum(float(x["len_sum"]) for x in cs) / n_done, "done": n_done, "contact": sum(float(x["terminated"]) for x in cs) / n_done,
-            **{f"rew_{k}": float(v) for k, v in zip(task.TERMS, rew)},
+            **{f"rew_{k}": float(v) for k, v in zip(reward_names, rew)},
             **{k: float(np.mean([x[k] for x in cs])) for k in ("reward", "scale", "avg_len", "term_geom", "nacon", "nonfinite_env")},
             "diverged": sum(float(x["diverged"]) for x in cs)}  # fmt: skip
 
@@ -868,7 +878,8 @@ def main(argv=None):
     else:
         xs = XSoma(cfg)
         carry = xs.init(jax.random.PRNGKey(cfg.seed))
-    print(f"[xsoma] {cfg.preset}, terrain x{cfg.terrain_scale}, {cfg.num_envs} environments, {jax.devices()[0]}", flush=True)
+    terrain = f"mixed terrain x{cfg.terrain_scale:g}" if cfg.terrain == "mix" else "flat terrain"
+    print(f"[xsoma] {cfg.robot}, {cfg.preset}, {terrain}, {cfg.num_envs} environments, {jax.devices()[0]}", flush=True)
     t_c = time.time()
     if not ready:
         progs = xs.compile_programs(carry)
@@ -907,7 +918,7 @@ def main(argv=None):
             rows = ring_rows(xs, ring)
             ls = [{**r["wm"], **r["pi"]} for r in rows]
             rec = {"it": it, "train_s": train_s, "wall_s": time.time() - t_launch, "env_steps": env_steps, "nonfinite": int(nonfinite),
-                   **collect_stats([r["collect"] for r in rows]), **{k: float(np.mean([x[k] for x in ls])) for k in ls[0]}}  # fmt: skip
+                   **collect_stats([r["collect"] for r in rows], xs.sim.reward_names), **{k: float(np.mean([x[k] for x in ls])) for k in ls[0]}}  # fmt: skip
             log.write(json.dumps(rec) + "\n")
             dt = max(train_s - prev_s, 1e-9)
             print(log_line(rec, cfg.log_every / dt, (env_steps - prev_env) / dt), flush=True)

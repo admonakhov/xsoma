@@ -90,7 +90,7 @@ def _sole_mirror(sim):
     """The mirror permutation of the sole collider points, from their world coordinates in the default pose."""
     p0 = jnp.zeros((1, 3), jnp.float32)
     R0 = jnp.eye(3, dtype=jnp.float32)[None]
-    q0 = jnp.asarray(task.DEFAULT_Q, jnp.float32)[None]
+    q0 = jnp.asarray(sim.robot.default_q, jnp.float32)[None]
     P, Rs = sim.kin.forward(p0, R0, q0)
     pts = np.asarray(P[0, sim.sole_frame] + np.einsum("nij,nj->ni", np.asarray(Rs[0, sim.sole_frame]), sim.sole_local), np.float64)
     M = np.asarray([1.0, -1.0, 1.0], np.float64)
@@ -109,15 +109,16 @@ def _sole_mirror(sim):
 def build(xs):
     """The signed permutations of the observation, action, and world model, and the per-layer maps."""
     sim, m = xs.sim, xs.sim.m
-    PJ = infer_mirror_from_model(m, list(range(1, m.njnt)), task.DOF)
+    robot = sim.robot
+    PJ = infer_mirror_from_model(m, list(range(1, m.njnt)), robot.dof)
     PJ_pos = (PJ[0], np.ones(len(PJ[0]), np.float32))  # positive per-joint scalars (kp, kd) swap without sign flip
     V, W = _id(3, M3), _id(3, -M3)  # a vector and a pseudovector (angular velocity) in a mirrored frame
     TILT = _id(6, [1.0, -1.0, -1.0, 1.0, 1.0, -1.0])  # mat_to_6d(M T M)
     LR = (np.asarray([1, 0]), np.ones(2, np.float32))  # a (left, right) pair
     term = {"actions": PJ, "base_ang_vel": W, "command_ang_vel": _id(1, [-1.0]), "command_lin_vel": _id(2, [1.0, -1.0]),
             "cos_phase": LR, "dof_pos": PJ, "dof_vel": PJ, "projected_gravity": V, "sin_phase": LR}  # fmt: skip
-    obs = cat(*[term[name] for name, _ in task.ACTOR_LAYOUT])
-    mass_names = list(task.MASS_BODIES)
+    obs = cat(*[term[name] for name, _ in task.actor_layout(robot.joints)])
+    mass_names = list(robot.mass_bodies)
     MASS = (np.asarray([mass_names.index(_partner(n)) for n in mass_names]), np.ones(len(mass_names), np.float32))
     XI = cat(PJ_pos, PJ_pos, MASS, _id(1), V, _id(1))  # kp, kd, mass_scales, torso_add, torso_com, friction
     SOLES = _sole_mirror(sim)
@@ -206,7 +207,8 @@ def _mlp32(layers, x, act, eps):
 
 def check(xs, maps):
     """Test the maps and the equivariance on this machine. Raises AssertionError on a failure."""
-    c, J, sim = xs.cfg, task.J, xs.sim
+    c, sim = xs.cfg, xs.sim
+    robot, J = sim.robot, sim.robot.joints
     rng = np.random.default_rng(0)
     N = 256
     f32 = lambda x: jnp.asarray(x, jnp.float32)  # noqa: E731
@@ -214,7 +216,7 @@ def check(xs, maps):
     Mm = f32(M3[:, None] * M3[None, :])
     quat = rng.normal(size=(N, 4))
     S = (f32(rng.normal(size=(N, 3)) * [1.0, 1.0, 0.05] + [0.0, 0.0, 0.8]), quat_to_mat(f32(quat / np.linalg.norm(quat, axis=-1, keepdims=True))),
-         f32(rng.normal(size=(N, 3))), f32(rng.normal(size=(N, 3))), f32(task.DEFAULT_Q + 0.3 * rng.normal(size=(N, J))), f32(rng.normal(size=(N, J))))  # fmt: skip
+         f32(rng.normal(size=(N, 3))), f32(rng.normal(size=(N, 3))), f32(robot.default_q + 0.3 * rng.normal(size=(N, J))), f32(rng.normal(size=(N, J))))  # fmt: skip
     Sm = (S[0] * M3, S[1] * Mm, S[2] * M3, -(S[3] * M3), jm(S[4]), jm(S[5]))  # the mirrored states
     flat = jnp.zeros_like(jnp.asarray(sim.heights))  # a flat ground: the mixed terrain itself has no mirror image
     v, vm = sim.view_state(S, flat), sim.view_state(Sm, flat)
@@ -228,9 +230,9 @@ def check(xs, maps):
         res.append((name, float(np.abs(got - want).max()), float(np.sqrt((want * want).mean()) + 1e-12), tol))
 
     # 1. the constants of the task are mirror symmetric
-    for name, x in (("kp", task.KP), ("kd", task.KD), ("effort", task.EFFORT), ("pose weights", task.POSE_W)):
+    for name, x in (("kp", robot.kp), ("kd", robot.kd), ("effort", robot.effort), ("pose weights", robot.pose_weights)):
         add(name, x[maps["act"][0]], x)
-    add("default pose", jm(f32(task.DEFAULT_Q)), task.DEFAULT_Q)
+    add("default pose", jm(f32(robot.default_q)), robot.default_q)
     # 2. forward kinematics: the frames and the terrain clearances of a mirrored state
     add("foot points", vm.robot.foot_p, v.robot.foot_p[:, ::-1] * M3)
     add("ankle links", vm.robot.feet_p, v.robot.feet_p[:, ::-1] * M3)
@@ -238,19 +240,21 @@ def check(xs, maps):
     add("body angular velocity", vm.robot.w, -(v.robot.w * M3))
     add("termination clearances (sorted)", jnp.sort(vm.clearance, -1), jnp.sort(v.clearance, -1))
     # 3. the observation and the reward
-    add("observation", task.observations(vm.robot, jm(a0), cmdm, phasem)[0], app(task.observations(v.robot, a0, cmd, phase)[0], maps["obs"]))
-    r, rm = task.reward_terms(v.robot, v.foot_h, a, a0, cmd, phase), task.reward_terms(vm.robot, vm.foot_h, jm(a), jm(a0), cmdm, phasem)
+    add("observation", task.observations(vm.robot, jm(a0), cmdm, phasem, robot_cfg=robot)[0],
+        app(task.observations(v.robot, a0, cmd, phase, robot_cfg=robot)[0], maps["obs"]))
+    r = task.reward_terms(v.robot, v.foot_h, a, a0, cmd, phase, robot)
+    rm = task.reward_terms(vm.robot, vm.foot_h, jm(a), jm(a0), cmdm, phasem, robot)
     add("reward terms", jnp.stack([rm[k] for k in task.TERMS]), jnp.stack([r[k] for k in task.TERMS]))
     # 4. the policy with tied weights
-    o = f32(rng.normal(size=(N, task.ACTOR_DIM)))
-    pi0 = nets.pi_init(jax.random.PRNGKey(1), task.ACTOR_DIM, J, hidden=tuple(int(x) for x in c.pi_hidden.split(",")))
+    o = f32(rng.normal(size=(N, robot.actor_dim)))
+    pi0 = nets.pi_init(jax.random.PRNGKey(1), robot.actor_dim, J, hidden=tuple(int(x) for x in c.pi_hidden.split(",")))
     pi1 = tie_init(pi0, maps["pi"])
     add("policy", _mlp32(pi1, app(o, maps["obs"]), jax.nn.elu, 1e-6), jm(_mlp32(pi1, o, jax.nn.elu, 1e-6)))
     # 5. the world model. Holosoma's MJCF gives two spheres of the left sole a radius of 10 mm and their partners on the right 8 mm, so
     # the sole clearances agree to 2 mm only. The tied network itself is exact.
     add("sole clearances", vm.soles, app(v.soles, maps["soles"]), 5e-3)
     xi = f32(rng.normal(size=(N, xs.xi_dim)))
-    tgt = f32(task.DEFAULT_Q + 0.2 * rng.normal(size=(N, J)))
+    tgt = f32(robot.default_q + 0.2 * rng.normal(size=(N, J)))
     add("world-model inputs", nets.wm_inputs(Sm, vm.height, vm.soles, jm(tgt), app(xi, maps["xi"])), app(nets.wm_inputs(S, v.height, v.soles, tgt, xi), maps["wm_in"]), 5e-3)
     wm0, _ = nets.wm_init(jax.random.PRNGKey(2), xs.wm_in, 12 + 2 * J, tuple(int(x) for x in c.wm_hidden.split(",")))
     wm0["net"][-1]["w"] = f32(rng.normal(size=wm0["net"][-1]["w"].shape) * 0.05)
